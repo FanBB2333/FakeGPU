@@ -70,6 +70,10 @@ FakeGPU 为开发、CI、兼容性检查和容量规划模拟面向 CUDA 的运�
 
 只有 passthrough、hybrid 和校准流程需要物理 GPU。
 
+示例中的 `TARGET_GPU_PROFILE` 由用户通过
+`python3 -m fakegpu doctor --list-profiles` 选择后设置。公开实验资料只披露 GPU
+架构；支持目录中的型号表示兼容能力，不表示维护者持有该设备。
+
 ### FakeGPU 能回答哪些问题
 
 | 问题 | 建议入口 | 需要物理 GPU |

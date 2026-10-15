@@ -74,6 +74,10 @@ should not be loaded at all.
 
 A physical GPU is needed only for passthrough, hybrid, and calibration runs.
 
+Examples use `TARGET_GPU_PROFILE` for a catalog ID you select with
+`python3 -m fakegpu doctor --list-profiles`. Public experiment records disclose
+architecture only; supported model names describe compatibility, not ownership.
+
 ### What FakeGPU answers
 
 | Question | Recommended path | Physical GPU |
@@ -322,7 +326,7 @@ samples with `calibrate observe-serving` or `calibrate collect-serving`.
 
 Verified with every `scripts/test.sh` suite and both validation manifests on
 macOS 26.5 arm64, Python 3.11.9, and PyTorch 2.9.1 CPU. The Transformers
-sampler also ran on an Blackwell GPU (PyTorch 2.11.0+cu128,
+sampler also ran on a Blackwell GPU (PyTorch 2.11.0+cu128,
 Transformers 5.14.1).
 
 | Validation layer | Maintained check | Result |

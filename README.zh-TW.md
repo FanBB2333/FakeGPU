@@ -64,6 +64,10 @@
 
 ## 專案介紹
 
+範例中的 `TARGET_GPU_PROFILE` 由使用者透過
+`python3 -m fakegpu doctor --list-profiles` 選擇後設定。公開實驗資料只披露 GPU
+架構；支援目錄中的型號表示相容能力，不表示維護者持有該裝置。
+
 FakeGPU 為開發、CI、相容性檢查與容量規劃模擬面向 CUDA 的執行環境：應用程式
 可以偵測可設定的 NVIDIA 風格裝置，已維護的運算會在 CPU 上執行，模擬的 GPU
 記憶體與通訊資料會被記錄。對於不應直接載入的工作負載，FakeGPU 也提供靜態
