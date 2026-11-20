@@ -1,9 +1,79 @@
 # FakeGPU 重构分析报告
 
-> 公开资料已隐藏实机型号及 UUID，仅保留架构描述。脱敏归档用于审阅；其中原始签名、源码摘要和字节数仍对应私有原件，不能把公开副本当作未经修改的校准输入，也不能按架构直接复用校准。
+> 公开资料已隐藏实机型号、UUID 及主机标识，仅保留架构描述。脱敏归档用于审阅；其中原始签名、源码摘要和字节数仍对应私有原件，不能把公开副本当作未经修改的校准输入，也不能按架构直接复用校准。
 
-> 最新进度见下方 **2026-10-15 / 连续推进验收清单**；此前交付见 **可复现长度分组与 packing 隔离边界**、**随机采样、跨数据规模与自动校准工作区**、**完整原生训练预算、缓存条件与显存边界**等阶段；实施前承诺审计与后续路线见 **功能闭环计划**；重构结果见 **历史主机A**。历史章节的行号、规模和待办状态不能直接代表当前代码。
+> 最新维护见下方 **2026-11-20 / 完整项目深入复核**；此前交付见 **核心模块逐文件复核**、**已实现功能收束**、**2026-10-15 / 连续推进验收清单**及后续历史章节。实施前承诺审计与后续路线见 **功能闭环计划**。历史章节的行号、规模和待办状态不能直接代表当前代码。
 > **约束：重构保持既有功能；经复现的 bug 单独修复、单独提交。**
+
+## 2026-11-20 / 完整项目深入复核
+
+继续由四位审阅者按职责检查上一轮核心范围之外的项目内容，最终覆盖全部 **821 个 Git 受控文件**及本轮新增的三个审阅输入。逐文件方法与最终公开文件 SHA256 见 [完整项目审阅清单](docs/en/project-review-2026-11-20.json)；清单自身不参与自身摘要。
+
+源码、测试、原生探针、脚本、CI、三语指南、示例和历史规划均已通读。**307 份 profile YAML**做全量解析、约束及吞吐派生核验；生成目录逐项对照。**45 份证据／清单文件（含 16 份 gzip）**做完整结构、关联、计数及隐私审计，嵌入日志不标记为人工逐行阅读。官网完整解析并检查正文、CSS、JavaScript、锚点与目录统计；三张文档截图已目视检查。
+
+本轮修复：
+
+- FakeCUDA 从 catalog 读取各设备 SM 数，BF16 支持判断跟随当前设备并接受标准 `including_emulation` 参数；名称与计算能力查询共用已有设备属性校验，删去重复回退。
+- 原生库目录检查、初始化和 preload 共用已有文件名解析，修复目录通过检查但启动时指向不存在版本文件的问题。
+- 验证清单复用 `structured_io.load_mapping`，支持 `.json.gz`，删除独立 JSON／TOML／YAML 解析器。
+- catalog 更新器兼容 Python 3.10；Linux 管理脚本支持绝对虚拟环境路径；hybrid 探针的真实基线直接使用原始环境。
+- checkpoint 测试补齐终止步数恰好整除保存间隔的常见分支，纠正测试将最后一次保存重复计数的问题。
+- 三语文档及 CLI 帮助明确 `preflight --stage` 仅标记报告目标，命令执行至结束；官网安装包含 PyTorch，并注明 Linux 默认 PTX/SASS 后端的 C++20 要求。真实 serving 校准使用用户指定的 `TARGET_GPU_PROFILE`，目录吞吐说明与实现一致。
+- 修正公开摘要、审阅归档及历史规划遗漏的 UUID／主机标签。首次修改前的字节已私有保全；嵌入的私有原件摘要及字节数保持原义，公开副本摘要单独记录。现有发布检查增加一条证据 UUID 规则。
+
+累计生产实现新增 **220 行**、删除 **735 行**，净减少 **515 行**；没有增加重试或兜底框架。
+
+最终 Python 回归 **2086 passed／3 skipped，208.78 秒，无失败**。跳过两项可选 TensorFlow 依赖及一项 CPU-only PyTorch 专用测试。原生 smoke、CPU 数值及禁用 CPU 模拟分支通过；两份 strict 验证清单 **7＋39 项通过**；示例九次 CPU 实验、离线比较和八设备监控单轮通过。
+
+另以已校验固定摘要的上游源码独立构建并实际运行 Linux PTX/SASS 后端：Driver PTX、镜像选择、五种编译目标的 cubin/fatbin 数值与全局变量、cuBLAS 互操作、六种程序／策略组合、父／子／孙内核均通过。nvcc 12.4 不支持的 `sm_100`／`sm_120` 未编译；未使用真实 GPU。
+
+PTX 关闭与启用的两份 wheel 各有 **129 个 Python 文件、307 份 profiles、7 个 JSON 及六个原生产物**逐字节对应源码／构建，仓库外安装后的原生内存往返、coordinator、FakeCUDA 前后向及优化器更新通过。Ruff、差异格式、目录生成一致性及发布隐私检查通过。历史归档继续是脱敏审阅材料，不作为未经修改的校准原件；本轮不新增物理 GPU 精度结论。
+
+## 2026-11-20 / 核心模块逐文件复核
+
+接续上一轮重点检查，四个并行审阅者按文件连续分段通读核心实现，并交叉复核修复。合并阅读区间后核对文件集合，覆盖 **129 个 Python 模块、69 个原生源码／头文件、8 个 CMake 文件、7 个运行时 JSON 和 3 个构建打包入口，共 216 个文件、当前快照 102,653 行**。逐文件路径、行数和最终源码 SHA256 见 [核心审阅覆盖清单](docs/en/core-review-2026-11-20.json)。307 份 profile YAML 另做全量自动校验，未计入逐份人工阅读范围。
+
+本轮新增修复与清理：
+
+- FakeCUDA：保留 `Module.to(cuda, dtype=...)` 的位置／关键字精度及 layout 参数，覆盖参数、buffer、前向及反向。
+- LLM：默认单文件权重优先于旧索引及其他变体；共享 embedding 和 phase 采样选择同步。关闭逐 token 报告时，缓存解码直接使用已有解析求和，避免构造全部步骤。
+- 静态显存：图指纹按张量在图中首次出现的顺序生成，避免内存地址变化使相同图的指纹不同。
+- 工具入口：LLM／serving 的 stdout JSON 保持单一文档；修复 dotted import 对静态调用分析的干扰、strict capability 检查对空构建目录误报成功，以及实验相对可执行文件忽略工作目录的问题。
+- 分布式：多跳传输调度时间至少覆盖完整路由时间；普通对端断开返回发送错误，避免 SIGPIPE 终止进程；移除 payload 解析中的整块额外复制。
+- CUDA／NVML：统一 PCI 查询及反查，修复驱动入口查询成功状态；切片指针的属性与设备归属使用所属分配。
+- 原生 ABI：EncoderStats 使用三个 32 位输出；cuBLASLt heuristic 使用正确的 64 字节 algorithm 与 96 字节结果布局。
+- NCCL：缺少必需符号的真实库初始化失败后释放 handle，后续初始化继续正确报告失败。
+- 删除无调用的旧 Driver 报告写入器、空注册函数、不可达分支和不可能触发的重复校验；复用 memcpy dispatch 与 CLI 字节换算。
+
+包含上一轮保留改动，生产实现累计新增 193 行、删除 661 行，净减少 **468 行**。新增测试集中于已复现问题及常用分支，没有增加重试或兜底框架。
+
+最终验收：**2076 passed／3 skipped，261.88 秒，无失败**。跳过原因是两项可选 TensorFlow 依赖缺失及一项 CPU-only PyTorch 专用测试。原生 smoke、八组 BLAS、六组数值对照、整数类型拒绝、PyTorch matmul、禁用 CPU 模拟的构建分支通过；两份现有 manifests 在 strict 下 **7＋39 项通过**。断连用例在沙箱外复现修复前 SIGPIPE 退出码 -13，修复后通过。Ruff、差异格式及源码／wheel 隐私检查通过。
+
+最终 wheel 的 129 个 Python 文件、307 个 profiles、7 个数据文件及六个原生产物与当前源码／构建逐字节一致；仓库外隔离安装的 native 内存往返、coordinator 与 FakeCUDA 训练步通过。本轮仍使用 PTX-disabled 原生构建，未进行 PTX／SASS 和真实 GPU 验证。
+
+## 2026-11-20 / 已实现功能收束
+
+扫描当前 Python 模块、原生 C++、构建及发布入口，并对照已有规划与维护测试。本轮只修复已实现功能和清理重复代码，不扩展历史路线中的硬件验收范围。
+
+- FakeCUDA 重复初始化：平台派生槽位不再写回进程环境；更新设备布局时重建传输路由和计数，避免旧拓扑污染后续复制。
+- 微调配置：展开嵌套字段后再自动识别框架，统一嵌套与平铺的 Hugging Face／LLaMA-Factory 配置行为。
+- 训练规划：识别 Accelerate 的 `fsdp_version` 与 `fsdp_reshard_after_forward`，保留已有显式分片策略优先级，沿用既有分片峰值模型。
+- 原生数值：修复 GEMV 在 `beta=0` 时读取旧输出产生 NaN，以及 FP16 次正规数解码指数偏差。
+- NVML：修复 legacy PCI bus ID 截断，并让 v3 共用基础 PCI 字段填充。
+- 简化实现：合并微调步数计算和 trace 区间合并，删除传输统计的宽异常吞噬，以及 cuBLAS 中 14 组无效果的指针模式查询和锁。
+
+新增六个 Python 回归用例，覆盖嵌套配置、训练分片配置、重复初始化后的布局及计数；原生用例补充 GEMV 输出、FP16 次正规数及普通 GPU／NVLink 对端 PCI 字段检查。生产实现新增 71 行、删除 185 行，净减少 **114 行**，没有增加兜底层。
+
+本轮验证：
+
+- 全量 Python：**2068 passed／3 skipped，222.73 秒**。两项跳过因未安装可选 TensorFlow，另一项只适用于 CPU-only PyTorch 构建。
+- 原生 smoke：通过，覆盖 307 个合成 profiles、CUDA C++、collectives、五组平台拓扑和 coordinator。
+- CPU 数值：八组 BLAS、六组 research numerics、十五项整数类型拒绝及 PyTorch matmul 均通过；research numerics 最大绝对误差为零。禁用 CPU 模拟的构建及 API 策略检查也通过。
+- 两份现有 validation manifests：**7＋39 项通过**。
+- Wheel：129 个 Python 文件、307 个 profiles 和六个原生产物与源码／构建一致；仓库外安装后的原生内存往返、FakeCUDA 训练步及全部 **46 个 CLI help** 通过。
+- Ruff、差异格式及源码／wheel 发布隐私检查通过。
+
+本轮原生构建关闭 PTX 执行，未验证 PTX／SASS 或真实 GPU。FSDP2 的 `reshard_after_forward=False` 沿用既有 `shard_grad_op` 峰值预算近似，不代表精确的分阶段持久显存模型，也不新增真机精度结论。
 
 ## 2026-10-15 / 连续推进验收清单
 
@@ -1427,7 +1497,7 @@ ruff（F401/F811/F841）检查是干净的——没有未使用的 import / 变�
 ### 4.2 模块拆分方案（均为机械移动，不改行为）
 
 - **`torch_patch.py`（4346 → ~6 个模块）**：`_profiles.py`（profile 解析，无 torch 依赖，`:63-226`）；`_cross_device.py`（`:228-368`）；`_allocator.py`（`_DeviceMemoryTracker` 及其自由函数，约 810 行，`:371-1184`，是最干净的一刀）；`_reporting.py`（`:1187-1332`，注意 `_dump_terminal_summary` 直接摸 tracker 私有字段，先给 tracker 一个公开 `report_rows()`）；`_ecosystem_compat.py`（HF/accelerate/FSDP/NCCL 第三方 shim，`:2777-3330`）；standalone 部分按 §1.1 处置。
-- **`smi.py`（4353 → ~6 个模块）**：查询 schema（`:53-403` + `:3845-3961`）；modeled 环境解析（`:406-1146`，纯函数）；publisher（`:1149-1500`，`torch_patch` 唯一依赖的部分）；inventory/归一化（`:1841-2046` + `:3042-3833`，`metrics.py` 真正需要的部分——现在 `metrics.py:18-23` 在 import `smi` 的私有函数，是缺共享模块的最明确信号）；renderers（约 900 行）；CLI。
+- **`smi.py`（4353 → ~6 个模块）**：查询 schema（`:53-403` + `:3845-3961`）；modeled 环境解析（`:历史主机A-1146`，纯函数）；publisher（`:1149-1500`，`torch_patch` 唯一依赖的部分）；inventory/归一化（`:1841-2046` + `:3042-3833`，`metrics.py` 真正需要的部分——现在 `metrics.py:18-23` 在 import `smi` 的私有函数，是缺共享模块的最明确信号）；renderers（约 900 行）；CLI。
 - **`calibration.py`（2873 → 4 个模块）**：比较/验证/bundle；serving observation 协议；transformers real-CUDA 适配器（唯一 import torch/transformers 的部分，现在为躲循环 import 在 `:2131` 懒加载 `llm_estimator`——强烈暗示它本就该在别处）；CLI。
 - **`serving_plan.py`（3722 → ~5 个模块）**：KV-pool 数学、vLLM 预算、speculative decoding、request manifest、CLI（详见 §3.2 合并后再拆）。
 - **`diffusion_estimator.py`（2327 → 4 个模块）**：pipeline inspection、profile 加载/校验（注意 `_local_profile` 产物绕过 `_validate_profile`，两套 schema 编码会漂移）、activation 模型、CLI。
