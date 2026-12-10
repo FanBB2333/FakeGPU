@@ -14,7 +14,6 @@ Hardware is identified strictly by ``target_profile``, ``architecture``,
 from __future__ import annotations
 
 import importlib
-import math
 import os
 import statistics
 from collections.abc import Sequence

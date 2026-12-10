@@ -1008,6 +1008,10 @@ def build_diffusion_lifecycle_events(report: Mapping[str, Any]) -> list[MemoryEv
     emitter.free("vae_decode", "vae_latents", lifetime_id="vae_latents")
     for lid in upcast_lids:
         emitter.free("vae_decode", "vae_upcast_weights", lifetime_id=lid)
+    if offload == "model":
+        for lid in vae_lids:
+            emitter.free("vae_decode", "vae_weights", lifetime_id=lid)
+        emitter.empty_cache("vae_decode", "offload_vae")
 
     return emitter.events
 

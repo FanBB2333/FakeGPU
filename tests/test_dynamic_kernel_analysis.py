@@ -475,4 +475,3 @@ def test_cli_stdout_and_argument_validation(
     with pytest.raises(SystemExit) as both_exc:
         analyze_kernel_main([str(ptx_path), "--dynamic", str(dyn_in)])
     assert both_exc.value.code == 2
-

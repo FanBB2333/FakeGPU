@@ -334,7 +334,7 @@ def test_fakecuda_e2e_mlp_two_streams_events_and_trace(tmp_path: Path) -> None:
         timeout=120,
     )
     assert proc.returncode == 0, proc.stderr[-3000:]
-    line = next(l for l in proc.stdout.splitlines() if l.startswith("RESULT "))
+    line = next(row for row in proc.stdout.splitlines() if row.startswith("RESULT "))
     data = json.loads(line[len("RESULT ") :])
 
     assert data["fwd_bwd_ms"] > 0.0
@@ -385,7 +385,7 @@ def test_faster_profile_h100_predicts_lower_time_than_t4(tmp_path: Path) -> None
             timeout=120,
         )
         assert proc.returncode == 0, proc.stderr[-3000:]
-        line = next(l for l in proc.stdout.splitlines() if l.startswith("MS "))
+        line = next(row for row in proc.stdout.splitlines() if row.startswith("MS "))
         return float(json.loads(line[len("MS ") :]))
 
     h100_ms = run_for_profile("h100")
@@ -427,7 +427,7 @@ def test_default_mode_without_virtual_clock_unchanged(tmp_path: Path) -> None:
         timeout=120,
     )
     assert proc.returncode == 0, proc.stderr[-3000:]
-    line = next(l for l in proc.stdout.splitlines() if l.startswith("DEFAULT "))
+    line = next(row for row in proc.stdout.splitlines() if row.startswith("DEFAULT "))
     data = json.loads(line[len("DEFAULT ") :])
     assert data["elapsed"] == 0.0
     assert data["summary"] is None
