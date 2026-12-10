@@ -44,6 +44,7 @@ import importlib
 import operator
 import os
 import re
+import sys
 import time
 import traceback
 import weakref
@@ -158,6 +159,14 @@ def _dump_terminal_summary() -> None:
         _DEVICE_PROFILES,
         transfers=_transfer_snapshot(),
     )
+    vc = _virtual_clock
+    if vc is not None:
+        from ._virtual_clock import configured_perf_trace_path
+
+        sys.stderr.write(
+            vc.format_summary_line(configured_perf_trace_path()) + "\n"
+        )
+        sys.stderr.flush()
 
 
 # Initialized later in patch() after _DEVICE_PROFILES is finalized
@@ -165,6 +174,63 @@ _memory_tracker: _DeviceMemoryTracker | None = None
 _smi_publisher: Any = None
 # Modeled host and peer copies (fakegpu.link_traffic.LinkTraffic)
 _link_traffic: Any = None
+# Opt-in modeled virtual GPU clock (fakegpu._virtual_clock.VirtualGPUClock)
+_virtual_clock: Any = None
+_virtual_clock_atexit_registered = False
+
+
+def _flush_virtual_clock_trace() -> None:
+    """Export the virtual clock trace to ``FAKEGPU_PERF_TRACE`` on exit."""
+    vc = _virtual_clock
+    if vc is None:
+        return
+    from ._virtual_clock import configured_perf_trace_path
+
+    trace_path = configured_perf_trace_path()
+    if trace_path is None:
+        return
+    # Avoid multi-rank torchrun workers overwriting rank 0's trace file.
+    world_size = os.environ.get("WORLD_SIZE", "").strip()
+    rank = os.environ.get("RANK", "").strip()
+    target = trace_path
+    if world_size.isdigit() and int(world_size) > 1 and rank.isdigit() and int(rank) > 0:
+        target = trace_path.with_name(f"{trace_path.stem}.rank{rank}{trace_path.suffix}")
+    try:
+        vc.export_chrome_trace(target)
+    except Exception:
+        pass
+
+
+def _init_virtual_clock() -> Any:
+    """Initialize or disable the opt-in process-global VirtualGPUClock."""
+    global _virtual_clock, _virtual_clock_atexit_registered
+    raw_flag = os.environ.get("FAKEGPU_VIRTUAL_CLOCK", "").strip().lower()
+    raw_trace = os.environ.get("FAKEGPU_PERF_TRACE", "").strip()
+    if raw_flag not in {"1", "true", "yes", "on"} and not raw_trace:
+        _virtual_clock = None
+        return None
+    from ._virtual_clock import VirtualGPUClock, load_configured_microbench
+
+    rank_env = os.environ.get("RANK", "").strip()
+    rank = int(rank_env) if rank_env.isdigit() else None
+    microbench = load_configured_microbench()
+    _virtual_clock = VirtualGPUClock(
+        device_profiles=_DEVICE_PROFILES,
+        microbench=microbench,
+        rank=rank,
+    )
+    if not _virtual_clock_atexit_registered:
+        atexit.register(_flush_virtual_clock_trace)
+        _virtual_clock_atexit_registered = True
+    return _virtual_clock
+
+
+def virtual_clock_summary() -> dict[str, Any] | None:
+    """Return the current modeled virtual GPU clock summary, or None if disabled."""
+    vc = _virtual_clock
+    if vc is None:
+        return None
+    return vc.summary()
 
 
 def _transfer_snapshot() -> dict[int, dict[str, Any]]:
@@ -654,6 +720,21 @@ def _install_upstream_dispatch_memory_tracking(upstream: Any) -> None:
             )
             if not is_non_tensor_getter:
                 capture._record_op(func, args, call_kwargs, wrapped, device_index)
+        vc = _virtual_clock
+        if vc is not None and (capture is None or _REPLAYING_GRAPH.get()):
+            try:
+                stream_id = int(upstream._current_stream(device_index).cuda_stream)
+                vc.record_aten_op(
+                    device_index,
+                    stream_id,
+                    func,
+                    cpu_args,
+                    cpu_kwargs,
+                    result,
+                    cudagraph=bool(_REPLAYING_GRAPH.get()),
+                )
+            except Exception:
+                pass
         return wrapped
 
     upstream.FakeCudaTensor.__torch_function__ = _tracked_torch_function
@@ -838,8 +919,39 @@ def _install_upstream_memory_category_hooks(upstream: Any, torch_mod: Any) -> No
 
     @functools.wraps(original_backward)
     def _tracked_backward(self, *args, **kwargs):
+        vc = _virtual_clock
+        if vc is None:
+            try:
+                return original_backward(self, *args, **kwargs)
+            finally:
+                _mark_registered_parameter_grads(upstream)
+
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        dev_idx = int(getattr(self, "device_index", upstream._CURRENT_DEVICE))
+        stream_id = int(upstream._current_stream(dev_idx).cuda_stream)
+        in_cudagraph = bool(_REPLAYING_GRAPH.get())
+
+        class _VirtualClockBackwardMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, d_args=(), d_kwargs=None):
+                res = func(*d_args, **(d_kwargs or {}))
+                try:
+                    vc.record_aten_op(
+                        dev_idx,
+                        stream_id,
+                        func,
+                        d_args,
+                        d_kwargs or {},
+                        res,
+                        cudagraph=in_cudagraph,
+                    )
+                except Exception:
+                    pass
+                return res
+
         try:
-            return original_backward(self, *args, **kwargs)
+            with _VirtualClockBackwardMode():
+                return original_backward(self, *args, **kwargs)
         finally:
             _mark_registered_parameter_grads(upstream)
 
@@ -2380,6 +2492,29 @@ def _install_stream_event_semantics(upstream: Any, torch_mod: Any) -> None:
         def device(self) -> Any:
             return torch_mod.device("cuda", self.device_index)
 
+        def synchronize(self) -> None:
+            vc = _virtual_clock
+            if vc is not None:
+                vc.synchronize_stream(int(self.device_index), int(self.cuda_stream))
+            return None
+
+        def wait_event(self, event: Any) -> None:
+            vc = _virtual_clock
+            if vc is not None and event is not None:
+                vc.wait_event(id(event), int(self.device_index), int(self.cuda_stream))
+            return None
+
+        def wait_stream(self, stream: Any) -> None:
+            vc = _virtual_clock
+            if vc is not None and stream is not None:
+                vc.wait_stream(
+                    int(self.device_index),
+                    int(self.cuda_stream),
+                    int(getattr(stream, "device_index", self.device_index)),
+                    int(getattr(stream, "cuda_stream", 0)),
+                )
+            return None
+
         def record_event(self, event: Any = None) -> Any:
             if event is None:
                 event = _Event()
@@ -2435,6 +2570,25 @@ def _install_stream_event_semantics(upstream: Any, torch_mod: Any) -> None:
             if stream is None:
                 stream = torch_mod.cuda.current_stream()
             self._fakegpu_device = torch_mod.device("cuda", stream.device_index)
+            vc = _virtual_clock
+            if vc is not None:
+                vc.record_event(
+                    id(self),
+                    int(stream.device_index),
+                    int(stream.cuda_stream),
+                )
+
+        def wait(self, stream: Any = None) -> None:
+            vc = _virtual_clock
+            if vc is not None:
+                if stream is None:
+                    stream = torch_mod.cuda.current_stream()
+                vc.wait_event(
+                    id(self),
+                    int(stream.device_index),
+                    int(stream.cuda_stream),
+                )
+            return None
 
         def elapsed_time(self, end_event: Any) -> float:
             if not (self._fakegpu_timing and getattr(end_event, "_fakegpu_timing", False)):
@@ -2445,6 +2599,9 @@ def _install_stream_event_semantics(upstream: Any, torch_mod: Any) -> None:
                 raise ValueError(
                     "Both events must be recorded before calculating elapsed time."
                 )
+            vc = _virtual_clock
+            if vc is not None:
+                return vc.elapsed_ms(id(self), id(end_event))
             return 0.0
 
     upstream._FakeStream = _Stream
@@ -2627,6 +2784,9 @@ def _install_device_index_validation(upstream: Any, torch_mod: Any) -> Any:
     def _synchronize(device: Any = None) -> None:
         # torch.cuda.synchronize enters torch.cuda.device(device) first.
         with _CudaDevice(device):
+            vc = _virtual_clock
+            if vc is not None:
+                vc.synchronize_device(int(upstream._CURRENT_DEVICE))
             return None
 
     torch_mod.cuda.synchronize = _synchronize
@@ -3914,11 +4074,62 @@ def _apply_enhancements_over_upstream(upstream: Any, torch_mod: Any) -> None:
     _patch_fsdp_runtime_compat(upstream.FakeCudaTensor)
     _patch_fsdp_simulated_gpu(upstream, torch_mod)
     _install_distributed_memory_accounting(upstream, torch_mod)
+    _install_virtual_clock_collective_hooks(upstream, torch_mod)
     _install_fsdp2_dtensor_memory_tracking(upstream, torch_mod)
     _patch_transformers_utils()
     _patch_accelerate_utils()
+    _init_virtual_clock()
 
     atexit.register(_dump_terminal_summary)
+
+
+def _install_virtual_clock_collective_hooks(upstream: Any, torch_mod: Any) -> None:
+    """Wrap torch.distributed collectives to record modeled comm ops when enabled."""
+    dist = getattr(torch_mod, "distributed", None)
+    if dist is None:
+        return
+    collective_names = (
+        "all_reduce",
+        "all_gather",
+        "all_gather_into_tensor",
+        "reduce_scatter",
+        "reduce_scatter_tensor",
+        "all_to_all",
+        "all_to_all_single",
+        "broadcast",
+    )
+    for op_name in collective_names:
+        original = getattr(dist, op_name, None)
+        if original is None or getattr(original, "_fakegpu_vc_wrapped", False):
+            continue
+
+        @functools.wraps(original)
+        def _wrapped_collective(
+            *args: Any,
+            __original: Any = original,
+            __op_name: str = op_name,
+            **kwargs: Any,
+        ) -> Any:
+            result = __original(*args, **kwargs)
+            vc = _virtual_clock
+            if vc is not None:
+                try:
+                    dev_idx = upstream._infer_device_index(args, kwargs)
+                    stream_id = int(upstream._current_stream(dev_idx).cuda_stream)
+                    vc.record_aten_op(
+                        dev_idx,
+                        stream_id,
+                        __op_name,
+                        args,
+                        kwargs,
+                        result,
+                    )
+                except Exception:
+                    pass
+            return result
+
+        _wrapped_collective._fakegpu_vc_wrapped = True
+        setattr(dist, op_name, _wrapped_collective)
 
 
 # ---------------------------------------------------------------------------
@@ -3975,6 +4186,7 @@ def patch(
             enabled=bool(_MEMORY_TRACKING and _DISPATCH_MEMORY_TRACKING)
         )
         _link_traffic = _new_link_traffic()
+        _init_virtual_clock()
         _resize_cuda_generators(_NUM_DEVICES)
         if _upstream_mod.is_initialized():
             _publish_cuda_generators()

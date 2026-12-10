@@ -74,6 +74,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Keep the run's JSON report and per-process records in this directory.",
     )
+    parser.add_argument(
+        "--perf-trace",
+        type=Path,
+        metavar="PATH",
+        help=(
+            "Enable the opt-in virtual GPU clock and write a modeled Perfetto/Chrome "
+            "trace JSON to PATH."
+        ),
+    )
+    parser.add_argument(
+        "--virtual-clock",
+        action="store_true",
+        help=(
+            "Enable the opt-in virtual GPU clock so CUDA events report modeled GPU "
+            "time ([modeled-clock])."
+        ),
+    )
+    parser.add_argument(
+        "--microbench-profile",
+        type=Path,
+        metavar="PATH",
+        help="Optional hardware microbench profile JSON for calibrated virtual-clock timing.",
+    )
     parser.add_argument("--no-summary", action="store_true", help="Do not print the summary.")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="The command to run, after --.")
     return parser
@@ -93,6 +116,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
+    perf_trace_path = (
+        ns.perf_trace.expanduser().resolve() if ns.perf_trace is not None else None
+    )
+    microbench_path = (
+        ns.microbench_profile.expanduser().resolve()
+        if ns.microbench_profile is not None
+        else None
+    )
+    virtual_clock_enabled = bool(ns.virtual_clock or perf_trace_path is not None)
+
     if ns.report_dir is not None:
         run_dir = ns.report_dir.expanduser().resolve()
         # Only the run's own subdirectory is cleared of an earlier run's records.
@@ -102,7 +135,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         run_dir = Path(tempfile.mkdtemp(prefix="fakegpu-run-"))
     try:
-        env = _child_environment(run_dir, profiles, machine)
+        effective_trace_path = (
+            perf_trace_path
+            if perf_trace_path is not None
+            else (run_dir / "virtual_clock_trace.json" if virtual_clock_enabled else None)
+        )
+        env = _child_environment(
+            run_dir,
+            profiles,
+            machine,
+            virtual_clock=virtual_clock_enabled,
+            perf_trace=effective_trace_path,
+            microbench_profile=microbench_path,
+        )
         publisher = None if machine else _LayoutPublisher(run_dir / "smi" / "layout.json", profiles, env)
         start = time.monotonic()
         try:
@@ -124,6 +169,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             layout=_layout_rows(profiles),
             records=load_records(run_dir / "records"),
         )
+        vc_summary = (
+            _load_virtual_clock_summary(effective_trace_path)
+            if virtual_clock_enabled and effective_trace_path is not None
+            else None
+        )
+        if vc_summary is not None:
+            report["virtual_clock"] = vc_summary
+            if perf_trace_path is not None:
+                report["perf_trace_path"] = str(perf_trace_path)
         _hand_records_to_outer_run(run_dir / "records")
         report_path = None
         if ns.report_dir is not None:
@@ -131,6 +185,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
         if not ns.no_summary:
             sys.stderr.write(render(report, report_path=report_path))
+            if virtual_clock_enabled:
+                _emit_virtual_clock_summary(vc_summary, perf_trace_path)
             sys.stderr.flush()
         return exit_code
     finally:
@@ -206,7 +262,15 @@ def _profiles_spec(profiles: Sequence[str]) -> str:
     return ",".join(f"{profile_id}:{count}" for profile_id, count in groups)
 
 
-def _child_environment(run_dir: Path, profiles: Sequence[str], machine: bool) -> dict[str, str]:
+def _child_environment(
+    run_dir: Path,
+    profiles: Sequence[str],
+    machine: bool,
+    *,
+    virtual_clock: bool = False,
+    perf_trace: Path | None = None,
+    microbench_profile: Path | None = None,
+) -> dict[str, str]:
     env = dict(os.environ)
     bootstrap = Path(__file__).resolve().parent / "_bootstrap"
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(bootstrap), env.get("PYTHONPATH")]))
@@ -215,6 +279,12 @@ def _child_environment(run_dir: Path, profiles: Sequence[str], machine: bool) ->
     env["FAKEGPU_RUN_LAYOUT"] = ",".join(profiles)
     # The run prints one summary for all processes instead of one per process.
     env["FAKEGPU_TERMINAL_REPORT"] = "0"
+    if virtual_clock or perf_trace is not None:
+        env["FAKEGPU_VIRTUAL_CLOCK"] = "1"
+        if perf_trace is not None:
+            env["FAKEGPU_PERF_TRACE"] = str(perf_trace)
+    if microbench_profile is not None:
+        env["FAKEGPU_MICROBENCH_PROFILE"] = str(microbench_profile)
     if not machine:
         # A run with its own GPUs stays out of the background machine, so
         # nvidia-smi inside the run shows exactly the GPUs the run sees.
@@ -228,6 +298,32 @@ def _child_environment(run_dir: Path, profiles: Sequence[str], machine: bool) ->
     _write_tool_shims(bin_dir)
     env["PATH"] = os.pathsep.join(filter(None, [str(bin_dir), env.get("PATH")]))
     return env
+
+
+def _load_virtual_clock_summary(trace_path: Path) -> dict | None:
+    try:
+        if not trace_path.exists():
+            return None
+        payload = json.loads(trace_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("summary"), dict):
+            return payload["summary"]
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _emit_virtual_clock_summary(
+    summary: dict | None,
+    perf_trace_path: Path | None,
+) -> None:
+    from ._virtual_clock import format_virtual_clock_summary
+
+    if summary is not None:
+        line = format_virtual_clock_summary(summary, trace_path=perf_trace_path)
+    else:
+        suffix = f" trace={perf_trace_path}" if perf_trace_path is not None else ""
+        line = f"[modeled-clock] no modeled GPU operations recorded{suffix}"
+    sys.stderr.write(line + "\n")
 
 
 def _write_tool_shims(bin_dir: Path) -> None:

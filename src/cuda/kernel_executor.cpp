@@ -5,6 +5,7 @@
 #if FAKEGPU_PTX_EXECUTION
 
 #include "global_state.hpp"
+#include "kernel_profile.hpp"
 #include "vgpu/error.hpp"
 #include "vgpu/exec/launch.hpp"
 #include "vgpu/ptx/parser.hpp"
@@ -51,6 +52,7 @@ struct Module {
     std::unordered_map<std::string, Global> globals;
     vgpu::exec::SymbolTable symbols;
     std::unordered_map<std::string, void*> functions;
+    std::unordered_map<std::string, PtxEntryStaticSummary> profile_summaries;
 
     ~Module() { if (cubin) vgpu::sass::unload(*cubin, *memory); }
 };
@@ -327,6 +329,9 @@ int load(const std::string& image, void** output) {
             module->code = vgpu::ptx::parse(image);
             validate_target(*module);
             initialize_globals(*module);
+            if (KernelProfiler::enabled()) {
+                module->profile_summaries = parse_ptx_entry_summaries(image);
+            }
             for (const auto& entry : module->code.entries) {
                 Function function{module.get(), &entry, entry.name, {}};
                 std::size_t offset = 0;
@@ -441,6 +446,22 @@ int launch(void* handle, const unsigned grid[3], const unsigned block[3],
             vgpu::sass::launch(*module.cubin, function.name, configuration, packed, memory, module.profile);
         else
             vgpu::exec::launch(*function.entry, configuration, packed, memory, module.profile, &module.symbols);
+        if (KernelProfiler::enabled()) {
+            const PtxEntryStaticSummary* summary = nullptr;
+            const auto summary_it = module.profile_summaries.find(function.name);
+            if (summary_it != module.profile_summaries.end()) {
+                summary = &summary_it->second;
+            }
+            KernelProfiler::instance().record_launch(build_dynamic_record(
+                function.name,
+                grid,
+                block,
+                shared_bytes,
+                module.device,
+                module.profile.id,
+                module.profile.architecture,
+                summary));
+        }
         return 0;
     });
 }

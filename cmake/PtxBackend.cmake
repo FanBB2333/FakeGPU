@@ -9,7 +9,10 @@ if(ENABLE_FAKEGPU_PTX_EXECUTION AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "ENABLE_FAKEGPU_PTX_EXECUTION currently requires Linux")
 endif()
 
-add_library(fake_gpu_kernel STATIC "${PROJECT_SOURCE_DIR}/src/cuda/kernel_executor.cpp")
+add_library(fake_gpu_kernel STATIC
+    "${PROJECT_SOURCE_DIR}/src/cuda/kernel_executor.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cuda/kernel_profile.cpp"
+)
 target_include_directories(fake_gpu_kernel PRIVATE "${PROJECT_SOURCE_DIR}/src/core")
 set_target_properties(fake_gpu_kernel PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

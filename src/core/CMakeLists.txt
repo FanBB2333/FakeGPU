@@ -4,6 +4,7 @@ add_library(fake_gpu_core OBJECT
     device.cpp
     link_traffic.cpp
     gpu_profile.cpp
+    virtual_clock.cpp
 )
 
 target_include_directories(fake_gpu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR})
