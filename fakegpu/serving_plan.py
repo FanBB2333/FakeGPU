@@ -24,7 +24,18 @@ from ._serving_kv import (
     load_serving_requests,
     serving_kv_model,
 )
+from ._serving_latency import estimate_serving_latency
 from ._serving_memory import _serving_batch_memory, _serving_request_set_memory
+from ._serving_parallel import (
+    build_serving_parallel_plan,
+    estimate_vllm_cudagraph_memory,
+    resolve_serving_topology,
+    shard_model_weights,
+)
+from ._serving_simulator import (
+    PREEMPTION_MODES,
+    simulate_serving_schedule,
+)
 from ._serving_speculative import (
     DEFAULT_SPECULATIVE_TOKENS,
     _load_speculative_draft,
@@ -56,7 +67,9 @@ from .llm_estimator import (
     VISION_UNMODELED_COMPONENTS,
     estimate_decoder_inference,
 )
+from .microbench import load_microbench_profile, validate_microbench_profile
 from .profile_catalog import get_profile
+from .structured_io import load_mapping
 
 
 __all__ = [
@@ -116,6 +129,21 @@ def estimate_serving_plan(
     vllm_max_num_batched_tokens: int | None = None,
     vllm_kv_cache_dtype: str | None = None,
     vllm_usage_context: str | None = None,
+    vllm_estimate_cudagraphs: bool = False,
+    tp: int = 1,
+    pp: int = 1,
+    ep: int = 1,
+    dp: int = 1,
+    moe_imbalance_factor: float = 1.0,
+    platform: str | None = None,
+    topology: Any = None,
+    microbench_profile: str | Path | Mapping[str, Any] | None = None,
+    estimate_latency: bool = False,
+    simulate_schedule: bool = False,
+    arrival_rate: float | None = None,
+    num_sim_requests: int = 32,
+    preemption_mode: str = "recompute",
+    sim_seed: int = 42,
     simulate_allocator: bool = False,
     alloc_conf: str | None = None,
 ) -> dict[str, Any]:
@@ -158,6 +186,7 @@ def estimate_serving_plan(
         vllm_max_num_batched_tokens=vllm_max_num_batched_tokens,
         vllm_kv_cache_dtype=vllm_kv_cache_dtype,
         vllm_usage_context=vllm_usage_context,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
         kv_cache_block_tokens=kv_cache_block_tokens,
         kv_cache_group_size=kv_cache_group_size,
         mla_kv_cache_layout=mla_kv_cache_layout,
@@ -168,6 +197,8 @@ def estimate_serving_plan(
     )
     runtime = capacity.runtime
     memory_utilization = capacity.memory_utilization
+    microbench = _resolve_microbench_profile(microbench_profile)
+    resolved_topology = resolve_serving_topology(topology)
 
     base = _estimate_serving_decoder(
         model_dir,
@@ -181,9 +212,53 @@ def estimate_serving_plan(
     dimensions = dict(base["model"])
     element_bytes = int(base["inputs"]["element_bytes"])
     parameter_bytes = int(base["memory"]["parameter_bytes"])
+
+    resolved_profile_id = _resolve_perf_profile_id(
+        target_profile=capacity.target,
+        microbench=microbench,
+        required=(estimate_latency or simulate_schedule),
+    )
+    parallel_requested = (
+        tp != 1
+        or pp != 1
+        or ep != 1
+        or dp != 1
+        or platform is not None
+        or resolved_topology is not None
+    )
+    parallel_plan = (
+        build_serving_parallel_plan(
+            dimensions,
+            parameter_bytes=parameter_bytes,
+            element_bytes=element_bytes,
+            tp=tp,
+            pp=pp,
+            ep=ep,
+            dp=dp,
+            moe_imbalance_factor=moe_imbalance_factor,
+            mla_kv_cache_layout=mla_kv_cache_layout,
+            kv_cache_strategy=kv_cache_strategy,
+            profile_id=resolved_profile_id,
+            platform=platform,
+            topology=resolved_topology,
+            microbench=microbench,
+            sample_tokens=active_sequences,
+        )
+        if parallel_requested
+        else None
+    )
+    if parallel_plan is not None and (tp > 1 or pp > 1 or ep > 1):
+        effective_dimensions = dict(parallel_plan["sharded_dimensions"])
+        effective_parameter_bytes = int(
+            parallel_plan["weight_sharding"]["per_rank_parameter_bytes"]
+        )
+    else:
+        effective_dimensions = dimensions
+        effective_parameter_bytes = parameter_bytes
+
     layout = _resolve_serving_layout(
         capacity=capacity,
-        dimensions=dimensions,
+        dimensions=effective_dimensions,
         element_bytes=element_bytes,
         kv_cache_strategy=kv_cache_strategy,
         kv_cache_block_tokens=kv_cache_block_tokens,
@@ -207,16 +282,18 @@ def estimate_serving_plan(
         prompt_tokens=prompt_tokens,
         attention_implementation=attention_implementation,
         target_dimensions=dimensions,
-        target_parameter_bytes=parameter_bytes,
+        target_parameter_bytes=effective_parameter_bytes,
         speculative_tokens=speculative_tokens,
         acceptance_rate=speculative_acceptance_rate,
     )
+    if speculative is not None and (tp > 1 or pp > 1):
+        speculative = _shard_speculative_draft(speculative, tp=tp, pp=pp)
 
     @functools.cache
     def batch_memory(sequence_count: int) -> dict[str, Any]:
         return _serving_batch_memory(
-            dimensions=dimensions,
-            parameter_bytes=parameter_bytes,
+            dimensions=effective_dimensions,
+            parameter_bytes=effective_parameter_bytes,
             active_sequences=sequence_count,
             prompt_tokens=prompt_tokens,
             generated_tokens=generated_tokens,
@@ -250,16 +327,21 @@ def estimate_serving_plan(
         memory_utilization=memory_utilization,
         vllm_kv_cache_memory_bytes=vllm_kv_cache_memory_bytes,
         vllm_non_kv_cache_memory_bytes=vllm_non_kv_cache_memory_bytes,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
         max_model_len_tokens=prompt_tokens + generated_tokens,
         layout=layout,
-        dimensions=dimensions,
-        parameter_bytes=parameter_bytes,
+        dimensions=effective_dimensions,
+        original_dimensions=dimensions,
+        parameter_bytes=effective_parameter_bytes,
         element_bytes=element_bytes,
         sm_count=capacity.sm_count,
         runtime_overhead_bytes=runtime_overhead_bytes,
         scheduler_overhead_bytes_per_sequence=(
             scheduler_overhead_bytes_per_sequence
         ),
+        speculative=speculative,
+        tp=tp,
+        pp=pp,
     )
     runtime_report = admission.runtime_report
     requested_for_report = admission.requested_for_report
@@ -318,7 +400,7 @@ def estimate_serving_plan(
         speculative_tokens=speculative_tokens,
         speculative_acceptance_rate=speculative_acceptance_rate,
     )
-    return _build_serving_report(
+    report = _build_serving_report(
         schema_version=SCHEMA_VERSION,
         method_base=(
             "safetensors_headers_plus_decoder_shape_and_serving_pool_model"
@@ -386,6 +468,41 @@ def estimate_serving_plan(
         ),
         simulate_allocator=simulate_allocator,
         alloc_conf=alloc_conf,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
+        parallel_plan=parallel_plan,
+        simulate_schedule=simulate_schedule,
+    )
+    return _attach_serving_v2_sections(
+        report,
+        dimensions=dimensions,
+        dtype=base["inputs"]["dtype"],
+        active_sequences=active_sequences,
+        prompt_tokens=prompt_tokens,
+        generated_tokens=generated_tokens,
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        shared_prefix_tokens=shared_prefix_tokens,
+        block_tokens=kv_cache_block_tokens,
+        max_batch_size=max_batch_size,
+        layout=layout,
+        runtime=runtime,
+        runtime_report=runtime_report,
+        usable_capacity_bytes=usable_capacity_bytes,
+        per_rank_parameter_bytes=effective_parameter_bytes,
+        runtime_overhead_bytes=runtime_overhead_bytes,
+        speculative=speculative,
+        parallel_plan=parallel_plan,
+        profile_id=resolved_profile_id,
+        platform=platform,
+        topology=resolved_topology,
+        microbench=microbench,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
+        estimate_latency=estimate_latency,
+        simulate_schedule=simulate_schedule,
+        arrival_rate=arrival_rate,
+        num_sim_requests=num_sim_requests,
+        preemption_mode=preemption_mode,
+        sim_seed=sim_seed,
+        sim_requests=None,
     )
 
 
@@ -431,12 +548,28 @@ def estimate_serving_request_set(
     vllm_max_num_batched_tokens: int | None = None,
     vllm_kv_cache_dtype: str | None = None,
     vllm_usage_context: str | None = None,
+    vllm_estimate_cudagraphs: bool = False,
+    tp: int = 1,
+    pp: int = 1,
+    ep: int = 1,
+    dp: int = 1,
+    moe_imbalance_factor: float = 1.0,
+    platform: str | None = None,
+    topology: Any = None,
+    microbench_profile: str | Path | Mapping[str, Any] | None = None,
+    estimate_latency: bool = False,
+    simulate_schedule: bool = False,
+    arrival_rate: float | None = None,
+    num_sim_requests: int = 32,
+    preemption_mode: str = "recompute",
+    sim_seed: int = 42,
     simulate_allocator: bool = False,
     alloc_conf: str | None = None,
 ) -> dict[str, Any]:
     """Plan ordered admission for a heterogeneous serving request set."""
 
-    normalized = _normalize_serving_requests(requests)
+    base_requests, sim_arrival_requests = _split_arrival_metadata(requests)
+    normalized = _normalize_serving_requests(base_requests)
     if max_batch_size is not None:
         _positive_integer(max_batch_size, "max_batch_size")
     _positive_integer(prefill_concurrency, "prefill_concurrency")
@@ -461,6 +594,7 @@ def estimate_serving_request_set(
         vllm_max_num_batched_tokens=vllm_max_num_batched_tokens,
         vllm_kv_cache_dtype=vllm_kv_cache_dtype,
         vllm_usage_context=vllm_usage_context,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
         kv_cache_block_tokens=kv_cache_block_tokens,
         kv_cache_group_size=kv_cache_group_size,
         mla_kv_cache_layout=mla_kv_cache_layout,
@@ -471,6 +605,8 @@ def estimate_serving_request_set(
     )
     runtime = capacity.runtime
     memory_utilization = capacity.memory_utilization
+    microbench = _resolve_microbench_profile(microbench_profile)
+    resolved_topology = resolve_serving_topology(topology)
 
     def max_model_len(count: int) -> int:
         return max(
@@ -493,9 +629,53 @@ def estimate_serving_request_set(
     dimensions = dict(base["model"])
     element_bytes = int(base["inputs"]["element_bytes"])
     parameter_bytes = int(base["memory"]["parameter_bytes"])
+
+    resolved_profile_id = _resolve_perf_profile_id(
+        target_profile=capacity.target,
+        microbench=microbench,
+        required=(estimate_latency or simulate_schedule),
+    )
+    parallel_requested = (
+        tp != 1
+        or pp != 1
+        or ep != 1
+        or dp != 1
+        or platform is not None
+        or resolved_topology is not None
+    )
+    parallel_plan = (
+        build_serving_parallel_plan(
+            dimensions,
+            parameter_bytes=parameter_bytes,
+            element_bytes=element_bytes,
+            tp=tp,
+            pp=pp,
+            ep=ep,
+            dp=dp,
+            moe_imbalance_factor=moe_imbalance_factor,
+            mla_kv_cache_layout=mla_kv_cache_layout,
+            kv_cache_strategy=kv_cache_strategy,
+            profile_id=resolved_profile_id,
+            platform=platform,
+            topology=resolved_topology,
+            microbench=microbench,
+            sample_tokens=len(normalized),
+        )
+        if parallel_requested
+        else None
+    )
+    if parallel_plan is not None and (tp > 1 or pp > 1 or ep > 1):
+        effective_dimensions = dict(parallel_plan["sharded_dimensions"])
+        effective_parameter_bytes = int(
+            parallel_plan["weight_sharding"]["per_rank_parameter_bytes"]
+        )
+    else:
+        effective_dimensions = dimensions
+        effective_parameter_bytes = parameter_bytes
+
     layout_inputs = dict(
         capacity=capacity,
-        dimensions=dimensions,
+        dimensions=effective_dimensions,
         element_bytes=element_bytes,
         kv_cache_strategy=kv_cache_strategy,
         kv_cache_block_tokens=kv_cache_block_tokens,
@@ -532,16 +712,18 @@ def estimate_serving_request_set(
         prompt_tokens=max_prompt_tokens,
         attention_implementation=attention_implementation,
         target_dimensions=dimensions,
-        target_parameter_bytes=parameter_bytes,
+        target_parameter_bytes=effective_parameter_bytes,
         speculative_tokens=speculative_tokens,
         acceptance_rate=speculative_acceptance_rate,
     )
+    if speculative is not None and (tp > 1 or pp > 1):
+        speculative = _shard_speculative_draft(speculative, tp=tp, pp=pp)
 
     @functools.cache
     def request_memory(request_count: int) -> dict[str, Any]:
         return _serving_request_set_memory(
-            dimensions=dimensions,
-            parameter_bytes=parameter_bytes,
+            dimensions=effective_dimensions,
+            parameter_bytes=effective_parameter_bytes,
             requests=normalized[:request_count],
             element_bytes=element_bytes,
             attention_implementation=attention_implementation,
@@ -574,16 +756,21 @@ def estimate_serving_request_set(
         memory_utilization=memory_utilization,
         vllm_kv_cache_memory_bytes=vllm_kv_cache_memory_bytes,
         vllm_non_kv_cache_memory_bytes=vllm_non_kv_cache_memory_bytes,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
         max_model_len_tokens=max_model_len(candidate_count),
         layout=layout,
-        dimensions=dimensions,
-        parameter_bytes=parameter_bytes,
+        dimensions=effective_dimensions,
+        original_dimensions=dimensions,
+        parameter_bytes=effective_parameter_bytes,
         element_bytes=element_bytes,
         sm_count=capacity.sm_count,
         runtime_overhead_bytes=runtime_overhead_bytes,
         scheduler_overhead_bytes_per_sequence=(
             scheduler_overhead_bytes_per_sequence
         ),
+        speculative=speculative,
+        tp=tp,
+        pp=pp,
     )
     runtime_report = admission.runtime_report
     requested_for_report = admission.requested_for_report
@@ -650,7 +837,7 @@ def estimate_serving_request_set(
         speculative_tokens=speculative_tokens,
         speculative_acceptance_rate=speculative_acceptance_rate,
     )
-    return _build_serving_report(
+    report = _build_serving_report(
         schema_version=REQUEST_SET_SCHEMA_VERSION,
         method_base=(
             "safetensors_headers_plus_decoder_shape_and_heterogeneous_"
@@ -742,6 +929,54 @@ def estimate_serving_request_set(
         ),
         simulate_allocator=simulate_allocator,
         alloc_conf=alloc_conf,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
+        parallel_plan=parallel_plan,
+        simulate_schedule=simulate_schedule,
+    )
+    avg_prompt = max(
+        1,
+        round(
+            sum(int(r["prompt_tokens"]) for r in normalized) / len(normalized)
+        ),
+    )
+    avg_generated = max(
+        1,
+        round(
+            sum(int(r["generated_tokens"]) for r in normalized)
+            / len(normalized)
+        ),
+    )
+    return _attach_serving_v2_sections(
+        report,
+        dimensions=dimensions,
+        dtype=base["inputs"]["dtype"],
+        active_sequences=requested_count,
+        prompt_tokens=avg_prompt,
+        generated_tokens=avg_generated,
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        shared_prefix_tokens=0,
+        block_tokens=kv_cache_block_tokens,
+        max_batch_size=max_batch_size,
+        layout=layout,
+        runtime=runtime,
+        runtime_report=runtime_report,
+        usable_capacity_bytes=usable_capacity_bytes,
+        per_rank_parameter_bytes=effective_parameter_bytes,
+        runtime_overhead_bytes=runtime_overhead_bytes,
+        speculative=speculative,
+        parallel_plan=parallel_plan,
+        profile_id=resolved_profile_id,
+        platform=platform,
+        topology=resolved_topology,
+        microbench=microbench,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
+        estimate_latency=estimate_latency,
+        simulate_schedule=simulate_schedule,
+        arrival_rate=arrival_rate,
+        num_sim_requests=len(sim_arrival_requests),
+        preemption_mode=preemption_mode,
+        sim_seed=sim_seed,
+        sim_requests=sim_arrival_requests,
     )
 
 
@@ -772,6 +1007,9 @@ def _build_serving_report(
     speculative_note: str,
     simulate_allocator: bool = False,
     alloc_conf: str | None = None,
+    vllm_estimate_cudagraphs: bool = False,
+    parallel_plan: Mapping[str, Any] | None = None,
+    simulate_schedule: bool = False,
 ) -> dict[str, Any]:
     """Build the shared report envelope for both serving-plan modes."""
     if not isinstance(simulate_allocator, bool):
@@ -839,12 +1077,33 @@ def _build_serving_report(
     if runtime == "vllm":
         unmodeled_components.extend(
             [
-                "vllm_cuda_graph_capture_memory",
+                *(
+                    []
+                    if vllm_estimate_cudagraphs
+                    else ["vllm_cuda_graph_capture_memory"]
+                ),
                 "vllm_torch_compile_profile_activation_changes",
                 "vllm_attention_backend_profile_workspaces",
             ]
         )
         report_notes.append(vllm_note)
+    if parallel_plan is not None and parallel_plan.get("enabled"):
+        unmodeled_components = [
+            item
+            for item in unmodeled_components
+            if item != "tensor_parallel_communication_and_rank_imbalance"
+        ]
+    if simulate_schedule:
+        unmodeled_components = [
+            item
+            for item in unmodeled_components
+            if item
+            not in {
+                "scheduler_queueing_and_preemption",
+                "scheduler_queueing_preemption_and_reordering",
+                "prefix_cache_lookup_eviction_and_copy_cost",
+            }
+        ]
     if speculative is not None:
         report_notes.append(speculative_note)
 
@@ -1110,6 +1369,7 @@ def _resolve_serving_capacity(
     vllm_max_num_batched_tokens: int | None,
     vllm_kv_cache_dtype: str | None,
     vllm_usage_context: str | None,
+    vllm_estimate_cudagraphs: bool = False,
     kv_cache_block_tokens: int | None,
     kv_cache_group_size: int,
     mla_kv_cache_layout: str,
@@ -1134,6 +1394,7 @@ def _resolve_serving_capacity(
         vllm_max_num_batched_tokens=vllm_max_num_batched_tokens,
         vllm_kv_cache_dtype=vllm_kv_cache_dtype,
         vllm_usage_context=vllm_usage_context,
+        vllm_estimate_cudagraphs=vllm_estimate_cudagraphs,
     )
     if kv_cache_block_tokens is not None:
         _positive_integer(kv_cache_block_tokens, "kv_cache_block_tokens")
@@ -1202,14 +1463,19 @@ def _serving_admission(
     memory_utilization: float,
     vllm_kv_cache_memory_bytes: int | None,
     vllm_non_kv_cache_memory_bytes: int | None,
+    vllm_estimate_cudagraphs: bool = False,
     max_model_len_tokens: int,
     layout: _ServingLayout,
     dimensions: Mapping[str, Any],
+    original_dimensions: Mapping[str, Any] | None = None,
     parameter_bytes: int,
     element_bytes: int,
     sm_count: int | None,
     runtime_overhead_bytes: int,
     scheduler_overhead_bytes_per_sequence: int,
+    speculative: Mapping[str, Any] | None = None,
+    tp: int = 1,
+    pp: int = 1,
 ) -> _ServingAdmission:
     """Admit as many of the first ``candidate_count`` sequences as fit.
 
@@ -1221,9 +1487,14 @@ def _serving_admission(
     if runtime == "vllm":
         batch_limits = layout.batch_limits or {}
         max_num_seqs = int(batch_limits["max_num_seqs"])
+        effective_param_bytes = int(parameter_bytes) + (
+            int(speculative["parameter_bytes"])
+            if speculative is not None
+            else 0
+        )
         profile = vllm_profile_memory(
             dimensions,
-            parameter_bytes=parameter_bytes,
+            parameter_bytes=effective_param_bytes,
             element_bytes=element_bytes,
             max_num_batched_tokens=int(
                 batch_limits["max_num_batched_tokens"]
@@ -1235,6 +1506,21 @@ def _serving_admission(
                 scheduler_overhead_bytes_per_sequence * max_num_seqs
             ),
         )
+        cudagraph_mem: dict[str, Any] | None = None
+        if vllm_estimate_cudagraphs:
+            cudagraph_mem = estimate_vllm_cudagraph_memory(
+                original_dimensions or dimensions,
+                element_bytes=element_bytes,
+                max_batch_size=max_num_seqs,
+                tp=tp,
+                pp=pp,
+            )
+            profile = dict(profile)
+            cg_bytes = int(cudagraph_mem["total_bytes"])
+            profile["cudagraph_memory_bytes"] = cg_bytes
+            profile["non_kv_cache_memory_bytes"] = (
+                int(profile["non_kv_cache_memory_bytes"]) + cg_bytes
+            )
         runtime_report = _build_vllm_runtime_report(
             requested_memory=requested,
             profile=profile,
@@ -1248,6 +1534,9 @@ def _serving_admission(
             kv_groups=layout.kv_groups or {},
             kv_cache_dtype=str(layout.kv_cache_dtype),
         )
+        if cudagraph_mem is not None:
+            runtime_report["configuration"]["estimate_cudagraphs"] = True
+            runtime_report["memory"]["cudagraph_memory"] = cudagraph_mem
         kv_cache_capacity_bytes = runtime_report["kv_cache"][
             "usable_bytes"
         ]
@@ -1517,6 +1806,7 @@ def _serving_runtime_configuration(
     vllm_max_num_batched_tokens: int | None = None,
     vllm_kv_cache_dtype: str | None = None,
     vllm_usage_context: str | None = None,
+    vllm_estimate_cudagraphs: bool = False,
 ) -> tuple[str, float]:
     normalized_runtime = str(runtime).strip().lower()
     if normalized_runtime not in SERVING_RUNTIMES:
@@ -1549,6 +1839,9 @@ def _serving_runtime_configuration(
         "vllm_max_num_batched_tokens": vllm_max_num_batched_tokens,
         "vllm_kv_cache_dtype": vllm_kv_cache_dtype,
         "vllm_usage_context": vllm_usage_context,
+        "vllm_estimate_cudagraphs": (
+            True if vllm_estimate_cudagraphs else None
+        ),
     }
     if normalized_runtime != "vllm":
         configured = [
@@ -1564,10 +1857,7 @@ def _serving_runtime_configuration(
         raise ServingPlanError(
             "runtime='vllm' requires kv_cache_strategy='paged'"
         )
-    if draft_model_dir is not None:
-        raise ServingPlanError(
-            "runtime='vllm' does not yet model speculative decoding"
-        )
+    _ = draft_model_dir
     if vllm_kv_cache_memory_bytes is not None:
         _positive_integer(
             vllm_kv_cache_memory_bytes,
@@ -1600,6 +1890,317 @@ def _serving_runtime_configuration(
             f"vllm_usage_context must be one of: {choices}"
         )
     return normalized_runtime, float(resolved_utilization)
+
+
+def _resolve_microbench_profile(
+    microbench_profile: str | Path | Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if microbench_profile is None:
+        return None
+    if isinstance(microbench_profile, Mapping):
+        return validate_microbench_profile(microbench_profile)
+    return load_microbench_profile(microbench_profile)
+
+
+def _resolve_perf_profile_id(
+    *,
+    target_profile: Mapping[str, Any] | None,
+    microbench: Mapping[str, Any] | None,
+    required: bool,
+) -> str | None:
+    if target_profile is not None and target_profile.get("id"):
+        return str(target_profile["id"])
+    if microbench is not None:
+        hw = microbench.get("hardware_identity")
+        if isinstance(hw, Mapping) and hw.get("target_profile"):
+            return str(hw["target_profile"])
+    if required:
+        raise ServingPlanError(
+            "latency estimation and schedule simulation require "
+            "--target-profile or --microbench-profile"
+        )
+    return None
+
+
+def _shard_speculative_draft(
+    speculative: Mapping[str, Any],
+    *,
+    tp: int,
+    pp: int,
+) -> dict[str, Any]:
+    draft_model = speculative["model"]
+    draft_tp = min(tp, int(draft_model["num_attention_heads"]))
+    draft_pp = min(pp, int(draft_model["num_hidden_layers"]))
+    sharded = shard_model_weights(
+        draft_model,
+        parameter_bytes=int(speculative["parameter_bytes"]),
+        tp=draft_tp,
+        pp=draft_pp,
+        ep=1,
+    )
+    per_rank_draft_bytes = int(sharded["per_rank_parameter_bytes"])
+    target_param_bytes = int(speculative["target_parameter_bytes"])
+    return {
+        **speculative,
+        "parameter_bytes": per_rank_draft_bytes,
+        "weight_bytes_ratio_to_target": (
+            per_rank_draft_bytes / target_param_bytes
+            if target_param_bytes
+            else None
+        ),
+    }
+
+
+def _split_arrival_metadata(
+    requests: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate optional arrival timing from base serving_requests.v1 fields."""
+
+    if (
+        not isinstance(requests, Sequence)
+        or isinstance(requests, (str, bytes, bytearray))
+        or not requests
+    ):
+        return list(requests) if isinstance(requests, Sequence) else [], []
+
+    base_rows: list[dict[str, Any]] = []
+    sim_rows: list[dict[str, Any]] = []
+    for index, row in enumerate(requests):
+        if not isinstance(row, Mapping):
+            base_rows.append(row)  # type: ignore[arg-type]
+            continue
+        if "request_id" in row and "prompt_token_ids" in row:
+            # Support fakegpu.online_serving_requests.v1 rows seamlessly.
+            req_id = row["request_id"]
+            prompt_tokens = len(row["prompt_token_ids"])
+            gen_tokens = row.get("max_tokens", 1)
+            arr_ms = float(row.get("arrival_offset_seconds", 0.0)) * 1_000.0
+            base_row = {
+                "id": req_id,
+                "prompt_tokens": prompt_tokens,
+                "generated_tokens": gen_tokens,
+            }
+            sim_row = {**base_row, "arrival_time_ms": arr_ms}
+        else:
+            base_row = {
+                k: v for k, v in row.items() if k != "arrival_time_ms"
+            }
+            sim_row = dict(row)
+            if "arrival_time_ms" in row and row["arrival_time_ms"] is not None:
+                arr = row["arrival_time_ms"]
+                if (
+                    isinstance(arr, bool)
+                    or not isinstance(arr, (int, float))
+                    or not math.isfinite(float(arr))
+                    or float(arr) < 0.0
+                ):
+                    raise ServingPlanError(
+                        f"requests[{index}].arrival_time_ms must be finite "
+                        "and non-negative"
+                    )
+        base_rows.append(base_row)
+        sim_rows.append(sim_row)
+    return base_rows, sim_rows
+
+
+def _load_serving_request_manifest(path: str | Path) -> dict[str, Any]:
+    """Load either serving_requests.v1 (with optional arrival_time_ms) or online_serving_requests.v1."""
+
+    payload = load_mapping(path)
+    schema = payload.get("schema_version")
+    source = str(Path(path).expanduser().resolve())
+    if schema == "fakegpu.online_serving_requests.v1":
+        raw_reqs = payload.get("requests")
+        if not isinstance(raw_reqs, list) or not raw_reqs:
+            raise ServingPlanError("requests must be a non-empty array")
+        return {
+            "schema_version": schema,
+            "source": source,
+            "requests": raw_reqs,
+        }
+    if schema != REQUEST_MANIFEST_SCHEMA_VERSION:
+        raise ServingPlanError(
+            "unsupported serving request schema "
+            f"{schema!r}; expected {REQUEST_MANIFEST_SCHEMA_VERSION!r}"
+        )
+    raw_reqs = payload.get("requests")
+    base_rows, sim_rows = _split_arrival_metadata(
+        raw_reqs if isinstance(raw_reqs, Sequence) else []
+    )
+    _normalize_serving_requests(base_rows)
+    return {
+        "schema_version": REQUEST_MANIFEST_SCHEMA_VERSION,
+        "source": source,
+        "requests": sim_rows,
+    }
+
+
+def _resolve_simulation_kv_pool(
+    *,
+    runtime: str,
+    runtime_report: Mapping[str, Any] | None,
+    layout: _ServingLayout,
+    usable_capacity_bytes: int | None,
+    per_rank_parameter_bytes: int,
+    runtime_overhead_bytes: int,
+    requested_kv_decode_bytes: int,
+    prefill_transient_bytes: int,
+) -> tuple[int, int]:
+    """Return ``(num_gpu_blocks, block_bytes)`` for discrete-event simulation."""
+
+    block_tokens = int(layout.block_tokens)
+    if runtime == "vllm" and runtime_report is not None:
+        kv_info = runtime_report["kv_cache"]
+        block_bytes = int(kv_info["block_bytes"])
+        if kv_info["num_gpu_blocks"] is not None:
+            # Reserve null block 0 just like vLLM's BlockPool.
+            return max(1, int(kv_info["num_gpu_blocks"]) - 1), block_bytes
+    kv_model = layout.kv_model
+    bytes_per_tok = (
+        int(kv_model["num_hidden_layers"])
+        * int(kv_model["elements_per_token_per_layer"])
+        * int(kv_model["element_bytes"])
+    )
+    block_bytes = max(1, block_tokens * bytes_per_tok)
+    if usable_capacity_bytes is not None:
+        avail_kv = max(
+            0,
+            int(usable_capacity_bytes)
+            - int(per_rank_parameter_bytes)
+            - int(prefill_transient_bytes)
+            - int(runtime_overhead_bytes),
+        )
+        return max(1, avail_kv // block_bytes), block_bytes
+    fallback_blocks = max(64, math.ceil(requested_kv_decode_bytes / block_bytes) * 2)
+    return fallback_blocks, block_bytes
+
+
+def _attach_serving_v2_sections(
+    report: dict[str, Any],
+    *,
+    dimensions: Mapping[str, Any],
+    dtype: str,
+    active_sequences: int,
+    prompt_tokens: int,
+    generated_tokens: int,
+    prefill_chunk_tokens: int | None,
+    shared_prefix_tokens: int,
+    block_tokens: int,
+    max_batch_size: int,
+    layout: _ServingLayout,
+    runtime: str,
+    runtime_report: Mapping[str, Any] | None,
+    usable_capacity_bytes: int | None,
+    per_rank_parameter_bytes: int,
+    runtime_overhead_bytes: int,
+    speculative: Mapping[str, Any] | None,
+    parallel_plan: Mapping[str, Any] | None,
+    profile_id: str | None,
+    platform: str | None,
+    topology: Any,
+    microbench: Mapping[str, Any] | None,
+    vllm_estimate_cudagraphs: bool,
+    estimate_latency: bool,
+    simulate_schedule: bool,
+    arrival_rate: float | None,
+    num_sim_requests: int,
+    preemption_mode: str,
+    sim_seed: int,
+    sim_requests: Sequence[Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    if parallel_plan is not None and parallel_plan.get("enabled"):
+        report["parallelism"] = {
+            k: v
+            for k, v in parallel_plan.items()
+            if k != "sharded_dimensions"
+        }
+
+    fusion_mode = "vllm_fused" if runtime == "vllm" else "eager"
+    mla_mode = str(layout.kv_model.get("mla_layout") or "latent")
+    use_cudagraph = bool(vllm_estimate_cudagraphs)
+
+    if estimate_latency:
+        assert profile_id is not None
+        latency_report = estimate_serving_latency(
+            profile_id,
+            dimensions,
+            active_sequences=active_sequences,
+            prompt_tokens=prompt_tokens,
+            generated_tokens=generated_tokens,
+            dtype=dtype,
+            prefill_chunk_tokens=prefill_chunk_tokens,
+            shared_prefix_tokens=shared_prefix_tokens,
+            parallel=parallel_plan,
+            microbench=microbench,
+            topology=topology,
+            platform=platform,
+            cudagraph=use_cudagraph,
+            fusion_mode=fusion_mode,
+            mla_mode=mla_mode,
+            speculative=speculative,
+        )
+        report["latency"] = latency_report
+        if (
+            speculative is not None
+            and latency_report.get("speculative_decoding") is not None
+        ):
+            report["speculative_decoding"]["latency_speedup"] = (
+                latency_report["speculative_decoding"]
+            )
+
+    if simulate_schedule:
+        assert profile_id is not None
+        num_gpu_blocks, block_bytes = _resolve_simulation_kv_pool(
+            runtime=runtime,
+            runtime_report=runtime_report,
+            layout=layout,
+            usable_capacity_bytes=usable_capacity_bytes,
+            per_rank_parameter_bytes=per_rank_parameter_bytes,
+            runtime_overhead_bytes=runtime_overhead_bytes,
+            requested_kv_decode_bytes=int(
+                report["kv_cache"]["decode"]["allocated_bytes"]
+            ),
+            prefill_transient_bytes=int(
+                report["memory"]["prefill_transient"]["peak_bytes"]
+            ),
+        )
+        if layout.batch_limits is not None:
+            max_batched_tokens = int(
+                layout.batch_limits["max_num_batched_tokens"]
+            )
+        elif prefill_chunk_tokens is not None:
+            max_batched_tokens = max(max_batch_size, int(prefill_chunk_tokens))
+        else:
+            max_batched_tokens = max(2048, max_batch_size)
+
+        sim_report = simulate_serving_schedule(
+            profile_id,
+            dimensions,
+            dtype=dtype,
+            num_gpu_blocks=num_gpu_blocks,
+            block_size=block_tokens,
+            block_bytes=block_bytes,
+            max_num_batched_tokens=max_batched_tokens,
+            max_num_seqs=max_batch_size,
+            requests=sim_requests,
+            arrival_rate_rps=arrival_rate,
+            num_requests=num_sim_requests,
+            prompt_tokens=prompt_tokens,
+            generated_tokens=generated_tokens,
+            shared_prefix_tokens=shared_prefix_tokens,
+            preemption_mode=preemption_mode,
+            seed=sim_seed,
+            parallel=parallel_plan,
+            microbench=microbench,
+            topology=topology,
+            platform=platform,
+            cudagraph=use_cudagraph,
+            fusion_mode=fusion_mode,
+            mla_mode=mla_mode,
+        )
+        report["simulation"] = sim_report
+
+    return report
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1757,6 +2358,83 @@ def main(argv: Sequence[str] | None = None) -> int:
             "Which vLLM entry point sets the batch defaults: api_server "
             "(vllm serve, default) or llm_class (the offline LLM class)."
         ),
+    )
+    parser.add_argument(
+        "--vllm-estimate-cudagraphs",
+        action="store_true",
+        help=(
+            "Budget vLLM CUDA Graph capture memory across decode batch sizes "
+            "and deduct it from the available KV pool."
+        ),
+    )
+    parser.add_argument(
+        "--tp",
+        type=int,
+        default=1,
+        help="Tensor parallelism degree (default: 1).",
+    )
+    parser.add_argument(
+        "--pp",
+        type=int,
+        default=1,
+        help="Pipeline parallelism degree (default: 1).",
+    )
+    parser.add_argument(
+        "--ep",
+        type=int,
+        default=1,
+        help="MoE expert parallelism degree (default: 1).",
+    )
+    parser.add_argument(
+        "--dp",
+        type=int,
+        default=1,
+        help="Data parallelism replica count (default: 1).",
+    )
+    parser.add_argument(
+        "--platform",
+        help="Host interconnect platform ID (e.g. hgx-h100-8gpu, pcie-4gpu).",
+    )
+    parser.add_argument(
+        "--topology",
+        help="Path to a cluster topology JSON/TOML/YAML definition.",
+    )
+    parser.add_argument(
+        "--microbench-profile",
+        help="Path to a fakegpu.microbench_profile.v1 calibration JSON.",
+    )
+    parser.add_argument(
+        "--estimate-latency",
+        action="store_true",
+        help="Estimate per-iteration prefill/decode latency, TTFT, TPOT, and throughput.",
+    )
+    parser.add_argument(
+        "--simulate-schedule",
+        action="store_true",
+        help="Run the discrete-event continuous-batching scheduler simulator.",
+    )
+    parser.add_argument(
+        "--arrival-rate",
+        type=float,
+        help="Poisson request arrival rate in requests/sec for --simulate-schedule.",
+    )
+    parser.add_argument(
+        "--num-sim-requests",
+        type=int,
+        default=32,
+        help="Number of synthetic requests for Poisson simulation (default: 32).",
+    )
+    parser.add_argument(
+        "--preemption-mode",
+        choices=sorted(PREEMPTION_MODES),
+        default="recompute",
+        help="KV preemption policy for --simulate-schedule (default: recompute).",
+    )
+    parser.add_argument(
+        "--sim-seed",
+        type=int,
+        default=42,
+        help="Deterministic random seed for --simulate-schedule (default: 42).",
     )
     parser.add_argument(
         "--draft-model-dir",
@@ -1918,13 +2596,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         vllm_max_num_batched_tokens=args.vllm_max_num_batched_tokens,
         vllm_kv_cache_dtype=args.vllm_kv_cache_dtype,
         vllm_usage_context=args.vllm_usage_context,
+        vllm_estimate_cudagraphs=args.vllm_estimate_cudagraphs,
+        tp=args.tp,
+        pp=args.pp,
+        ep=args.ep,
+        dp=args.dp,
+        platform=args.platform,
+        topology=args.topology,
+        microbench_profile=args.microbench_profile,
+        estimate_latency=args.estimate_latency,
+        simulate_schedule=args.simulate_schedule,
+        arrival_rate=args.arrival_rate,
+        num_sim_requests=args.num_sim_requests,
+        preemption_mode=args.preemption_mode,
+        sim_seed=args.sim_seed,
         simulate_allocator=args.simulate_allocator,
         alloc_conf=args.alloc_conf,
     )
 
     try:
         if args.requests:
-            request_manifest = load_serving_requests(args.requests)
+            request_manifest = _load_serving_request_manifest(args.requests)
             report = estimate_serving_request_set(
                 args.model_dir,
                 request_manifest["requests"],
@@ -2025,6 +2717,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"simulated reserved {_format_bytes(sim['simulated_reserved_peak_bytes'])} "
             f"(+{_format_bytes(sim['fragmentation_overhead_bytes'])}, "
             f"{sim['reliability']})"
+        )
+    if report.get("parallelism") is not None:
+        par = report["parallelism"]
+        print(
+            "  parallelism: "
+            f"TP={par['tp']} PP={par['pp']} EP={par['ep']} DP={par['dp']} "
+            f"({par['total_gpus']} GPUs)"
+        )
+    if report.get("latency") is not None:
+        lat = report["latency"]
+        print(
+            "  latency estimate: "
+            f"TTFT {lat['ttft_ms']:.2f} ms, "
+            f"TPOT {lat['tpot_ms']:.2f} ms, "
+            f"output {lat['throughput']['output_tokens_per_second']:.1f} tok/s "
+            f"({lat['reliability']})"
+        )
+    if report.get("simulation") is not None:
+        sim_sum = report["simulation"]["summary"]
+        ttft_p50 = (
+            f"{sim_sum['ttft_ms']['p50']:.2f} ms"
+            if sim_sum["ttft_ms"] is not None
+            else "n/a"
+        )
+        tpot_p50 = (
+            f"{sim_sum['tpot_ms']['p50']:.2f} ms"
+            if sim_sum["tpot_ms"] is not None
+            else "n/a"
+        )
+        print(
+            "  schedule simulation: "
+            f"{sim_sum['completed_requests']}/{sim_sum['total_requests']} completed, "
+            f"TTFT p50={ttft_p50}, TPOT p50={tpot_p50}, "
+            f"output {sim_sum['output_tokens_per_second']:.1f} tok/s, "
+            f"preemptions={sim_sum['preemption_count']} "
+            f"({report['simulation']['reliability']})"
         )
     print("  accuracy: uncalibrated")
     return 0

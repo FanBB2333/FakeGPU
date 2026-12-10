@@ -69,7 +69,8 @@ JSON 路徑的位置都可以使用 `.json.gz`。壓縮輸出採用原子寫入�
 
 | 指令 | 用途 |
 |---|---|
-| `fakegpu plan-training` | 統一分散式訓練設定並估算單 rank GPU 記憶體 |
+| `fakegpu plan-training` | 統一分散式訓練設定並估算單 rank GPU 記憶體與可選 4D 步耗時 |
+| `fakegpu recommend-parallel` | 自動搜尋合法 4D 平行訓練設定、過濾 OOM 並輸出帕累托最佳推薦與 DeepSpeed/FSDP 設定草稿 |
 | `fakegpu simulate-topology` | 模擬 collective 路由與鏈路競爭 |
 | `fakegpu replay-trace` | 彙整運算、通訊、等待與 GPU 記憶體時間軸 |
 | `fakegpu coordinator` | 管理分散式模擬 coordinator |

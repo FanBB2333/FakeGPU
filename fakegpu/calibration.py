@@ -46,6 +46,12 @@ VERIFICATION_SCHEMA_VERSION = "fakegpu.calibration_verification.v1"
 SERVING_OBSERVATION_SCHEMA_VERSION = (
     "fakegpu.serving_memory_observation.v1"
 )
+SERVING_LATENCY_COMPARISON_SCHEMA_VERSION = (
+    "fakegpu.serving_latency_comparison.v1"
+)
+SERVING_LATENCY_VERIFICATION_SCHEMA_VERSION = (
+    "fakegpu.serving_latency_verification.v1"
+)
 def compare_memory_reports(
     prediction: Mapping[str, Any],
     observation: Mapping[str, Any],
@@ -1122,6 +1128,71 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_json_path_argument(microbench_parser)
 
+    compare_lat_parser = subparsers.add_parser(
+        "compare-serving-latency",
+        help=(
+            "Compare a plan-serving --simulate-schedule report against a "
+            "benchmark-serving report."
+        ),
+    )
+    compare_lat_parser.add_argument("prediction")
+    compare_lat_parser.add_argument("observation")
+    compare_lat_parser.add_argument(
+        "--ttft-sla-ms",
+        type=float,
+        help="Optional TTFT SLA threshold in milliseconds for false-safe check.",
+    )
+    compare_lat_parser.add_argument(
+        "--tpot-sla-ms",
+        type=float,
+        help="Optional TPOT SLA threshold in milliseconds for false-safe check.",
+    )
+    add_json_path_argument(compare_lat_parser)
+
+    verify_lat_parser = subparsers.add_parser(
+        "verify-serving-latency",
+        help=(
+            "Apply relative-error and SLA false-safe gates to serving latency "
+            "comparison reports (or a prediction/observation pair)."
+        ),
+    )
+    verify_lat_parser.add_argument("reports", nargs="+")
+    verify_lat_parser.add_argument(
+        "--max-ttft-error-percent",
+        type=float,
+        default=30.0,
+        help="Maximum allowed P50/P95 TTFT relative error percent (default: 30).",
+    )
+    verify_lat_parser.add_argument(
+        "--max-tpot-error-percent",
+        type=float,
+        default=30.0,
+        help="Maximum allowed P50/P95 TPOT relative error percent (default: 30).",
+    )
+    verify_lat_parser.add_argument(
+        "--max-throughput-error-percent",
+        type=float,
+        default=30.0,
+        help="Maximum allowed throughput relative error percent (default: 30).",
+    )
+    verify_lat_parser.add_argument(
+        "--ttft-sla-ms",
+        type=float,
+        help="Optional TTFT SLA threshold in milliseconds for false-safe check.",
+    )
+    verify_lat_parser.add_argument(
+        "--tpot-sla-ms",
+        type=float,
+        help="Optional TPOT SLA threshold in milliseconds for false-safe check.",
+    )
+    verify_lat_parser.add_argument(
+        "--max-false-safe-count",
+        type=int,
+        default=0,
+        help="Maximum allowed SLA false-safe violations (default: 0).",
+    )
+    add_json_path_argument(verify_lat_parser)
+
     return parser
 
 
@@ -1287,6 +1358,58 @@ def _dispatch(
                 ),
             )
             _emit(args, report, "Calibration verification", _print_verification)
+            return 0 if report["status"] == "passed" else 1
+
+        if args.action == "compare-serving-latency":
+            prediction = load_mapping(args.prediction)
+            observation = load_mapping(args.observation)
+            report = compare_serving_latency_reports(
+                prediction,
+                observation,
+                ttft_sla_ms=args.ttft_sla_ms,
+                tpot_sla_ms=args.tpot_sla_ms,
+            )
+            _emit(
+                args,
+                report,
+                "Serving latency comparison",
+                _print_serving_latency_comparison,
+            )
+            return 0
+
+        if args.action == "verify-serving-latency":
+            loaded_reports, labels = _load_reports(args.reports)
+            if (
+                len(loaded_reports) == 2
+                and loaded_reports[0].get("schema_version")
+                != SERVING_LATENCY_COMPARISON_SCHEMA_VERSION
+                and loaded_reports[1].get("schema_version")
+                != SERVING_LATENCY_COMPARISON_SCHEMA_VERSION
+            ):
+                comp = compare_serving_latency_reports(
+                    loaded_reports[0],
+                    loaded_reports[1],
+                    ttft_sla_ms=args.ttft_sla_ms,
+                    tpot_sla_ms=args.tpot_sla_ms,
+                )
+                loaded_reports = [comp]
+                labels = [f"{labels[0]}_vs_{labels[1]}"]
+            report = verify_serving_latency_reports(
+                loaded_reports,
+                labels=labels,
+                max_ttft_error_percent=args.max_ttft_error_percent,
+                max_tpot_error_percent=args.max_tpot_error_percent,
+                max_throughput_error_percent=args.max_throughput_error_percent,
+                ttft_sla_ms=args.ttft_sla_ms,
+                tpot_sla_ms=args.tpot_sla_ms,
+                max_false_safe_count=args.max_false_safe_count,
+            )
+            _emit(
+                args,
+                report,
+                "Serving latency verification",
+                _print_serving_latency_verification,
+            )
             return 0 if report["status"] == "passed" else 1
 
         reports, labels = _load_reports(args.reports)
@@ -1904,13 +2027,597 @@ def _print_microbench_profile(report: Mapping[str, Any]) -> None:
     print(f"  GEMM dtypes: {', '.join(dtypes)}")
 
 
+def _positive_float_or_none(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise CalibrationError(f"{name} must be finite and positive")
+    return float(value)
+
+
+def _finite_number(value: Any) -> float | None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+        return None
+    return float(value)
+
+
+def _extract_predicted_serving_latency(
+    report: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Extract normalized serving latency metrics from a plan-serving/simulation report."""
+
+    summary: Mapping[str, Any] | None = None
+    reliability = None
+    source_schema = str(report.get("schema_version") or "")
+
+    sim = report.get("simulation")
+    if isinstance(sim, Mapping) and isinstance(sim.get("summary"), Mapping):
+        summary = sim["summary"]
+        reliability = sim.get("reliability") or summary.get("reliability")
+    elif source_schema == "fakegpu.serving_simulation.v1" and isinstance(
+        report.get("summary"), Mapping
+    ):
+        summary = report["summary"]
+        reliability = report.get("reliability") or summary.get("reliability")
+
+    if summary is not None:
+        ttft = summary.get("ttft_ms")
+        tpot = summary.get("tpot_ms")
+        metrics: dict[str, float] = {}
+        if isinstance(ttft, Mapping):
+            for q in ("p50", "p95", "mean"):
+                val = _finite_number(ttft.get(q))
+                if val is not None:
+                    metrics[f"ttft_{q}_ms"] = val
+        if isinstance(tpot, Mapping):
+            for q in ("p50", "p95", "mean"):
+                val = _finite_number(tpot.get(q))
+                if val is not None:
+                    metrics[f"tpot_{q}_ms"] = val
+        for key in ("output_tokens_per_second", "requests_per_second"):
+            val = _finite_number(summary.get(key))
+            if val is not None:
+                metrics[key] = val
+        if metrics:
+            return {
+                "schema_version": source_schema,
+                "reliability": reliability,
+                "metrics": metrics,
+            }
+
+    lat = report.get("latency")
+    if isinstance(lat, Mapping):
+        metrics = {}
+        ttft_val = _finite_number(lat.get("ttft_ms"))
+        if ttft_val is not None:
+            metrics["ttft_p50_ms"] = ttft_val
+            metrics["ttft_p95_ms"] = ttft_val
+        tpot_val = _finite_number(lat.get("tpot_ms"))
+        if tpot_val is not None:
+            metrics["tpot_p50_ms"] = tpot_val
+            metrics["tpot_p95_ms"] = tpot_val
+        tp_sec = lat.get("throughput")
+        if isinstance(tp_sec, Mapping):
+            for key in ("output_tokens_per_second", "requests_per_second"):
+                val = _finite_number(tp_sec.get(key))
+                if val is not None:
+                    metrics[key] = val
+        if metrics:
+            return {
+                "schema_version": source_schema,
+                "reliability": lat.get("reliability"),
+                "metrics": metrics,
+            }
+
+    raise CalibrationError(
+        "prediction report contains no serving simulation or latency metrics"
+    )
+
+
+def _extract_observed_serving_latency(
+    report: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Extract observed TTFT, TPOT, and throughput from benchmark-serving JSON."""
+
+    source_schema = str(report.get("schema_version") or "")
+    metrics: dict[str, float] = {}
+
+    rounds = report.get("rounds")
+    if isinstance(rounds, list) and rounds:
+        ttft_samples_ms: list[float] = []
+        tpot_samples_ms: list[float] = []
+        out_tps_samples: list[float] = []
+        rps_samples: list[float] = []
+        round_ttft_p50: list[float] = []
+        round_ttft_p95: list[float] = []
+
+        for rnd in rounds:
+            if not isinstance(rnd, Mapping):
+                continue
+            wall = _finite_number(rnd.get("wall_seconds"))
+            succeeded = _finite_number(rnd.get("succeeded"))
+            out_tps = _finite_number(
+                rnd.get("successful_completion_tokens_per_wall_second")
+            )
+            if out_tps is not None and out_tps > 0:
+                out_tps_samples.append(out_tps)
+            if wall is not None and wall > 0 and succeeded is not None and succeeded > 0:
+                rps_samples.append(succeeded / wall)
+
+            first_dist = rnd.get("first_nonempty_text_seconds")
+            if isinstance(first_dist, Mapping):
+                p50 = _finite_number(first_dist.get("p50"))
+                p95 = _finite_number(first_dist.get("p95"))
+                if p50 is not None:
+                    round_ttft_p50.append(p50 * 1_000.0)
+                if p95 is not None:
+                    round_ttft_p95.append(p95 * 1_000.0)
+
+            reqs = rnd.get("requests")
+            if isinstance(reqs, list):
+                for row in reqs:
+                    if not isinstance(row, Mapping):
+                        continue
+                    if row.get("status") not in (None, "succeeded"):
+                        continue
+                    first_s = _finite_number(
+                        row.get("first_nonempty_text_seconds")
+                    )
+                    e2e_s = _finite_number(row.get("end_to_end_seconds"))
+                    if first_s is not None:
+                        ttft_samples_ms.append(first_s * 1_000.0)
+                    explicit_tpot = _finite_number(row.get("tpot_ms"))
+                    if explicit_tpot is not None:
+                        tpot_samples_ms.append(explicit_tpot)
+                    elif first_s is not None and e2e_s is not None:
+                        usage = row.get("usage")
+                        comp_tokens = (
+                            _finite_number(usage.get("completion_tokens"))
+                            if isinstance(usage, Mapping)
+                            else _finite_number(
+                                row.get("completion_tokens_requested")
+                            )
+                        )
+                        if comp_tokens is not None and comp_tokens > 1:
+                            decode_s = max(0.0, e2e_s - first_s)
+                            tpot_samples_ms.append(
+                                (decode_s / (comp_tokens - 1.0)) * 1_000.0
+                            )
+
+        if ttft_samples_ms:
+            metrics["ttft_p50_ms"] = _percentile(ttft_samples_ms, 0.50)
+            metrics["ttft_p95_ms"] = _percentile(ttft_samples_ms, 0.95)
+            metrics["ttft_mean_ms"] = statistics.fmean(ttft_samples_ms)
+        elif round_ttft_p50:
+            metrics["ttft_p50_ms"] = statistics.fmean(round_ttft_p50)
+            if round_ttft_p95:
+                metrics["ttft_p95_ms"] = statistics.fmean(round_ttft_p95)
+
+        if tpot_samples_ms:
+            metrics["tpot_p50_ms"] = _percentile(tpot_samples_ms, 0.50)
+            metrics["tpot_p95_ms"] = _percentile(tpot_samples_ms, 0.95)
+            metrics["tpot_mean_ms"] = statistics.fmean(tpot_samples_ms)
+
+        if out_tps_samples:
+            metrics["output_tokens_per_second"] = statistics.fmean(
+                out_tps_samples
+            )
+        if rps_samples:
+            metrics["requests_per_second"] = statistics.fmean(rps_samples)
+
+    if not metrics:
+        # Fallback for direct observed summary reports.
+        src = (
+            report["summary"]
+            if isinstance(report.get("summary"), Mapping)
+            else report
+        )
+        ttft = src.get("ttft_ms")
+        if isinstance(ttft, Mapping):
+            for q in ("p50", "p95", "mean"):
+                val = _finite_number(ttft.get(q))
+                if val is not None:
+                    metrics[f"ttft_{q}_ms"] = val
+        tpot = src.get("tpot_ms")
+        if isinstance(tpot, Mapping):
+            for q in ("p50", "p95", "mean"):
+                val = _finite_number(tpot.get(q))
+                if val is not None:
+                    metrics[f"tpot_{q}_ms"] = val
+        for key in ("output_tokens_per_second", "requests_per_second"):
+            val = _finite_number(src.get(key))
+            if val is not None:
+                metrics[key] = val
+
+    if not metrics:
+        raise CalibrationError(
+            "observation report contains no comparable serving latency metrics"
+        )
+    return {
+        "schema_version": source_schema,
+        "metrics": metrics,
+    }
+
+
+def _evaluate_sla_checks(
+    comparisons_by_metric: Mapping[str, Mapping[str, Any]],
+    *,
+    ttft_sla_ms: float | None,
+    tpot_sla_ms: float | None,
+    report_label: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    sla_checks: dict[str, Any] = {}
+    false_safe_events: list[dict[str, Any]] = []
+
+    for sla_name, sla_limit, candidates in (
+        ("ttft", ttft_sla_ms, ("ttft_p95_ms", "ttft_p50_ms")),
+        ("tpot", tpot_sla_ms, ("tpot_p95_ms", "tpot_p50_ms")),
+    ):
+        if sla_limit is None:
+            continue
+        chosen = next(
+            (comparisons_by_metric[k] for k in candidates if k in comparisons_by_metric),
+            None,
+        )
+        if chosen is None:
+            sla_checks[sla_name] = {
+                "sla_ms": sla_limit,
+                "metric": None,
+                "status": "metric_unavailable",
+                "false_safe": False,
+            }
+            continue
+        pred = float(chosen["predicted"])
+        obs = float(chosen["observed"])
+        pred_meets = pred <= sla_limit
+        obs_meets = obs <= sla_limit
+        is_false_safe = pred_meets and not obs_meets
+        entry = {
+            "sla_ms": sla_limit,
+            "metric": chosen["metric"],
+            "predicted_ms": pred,
+            "observed_ms": obs,
+            "predicted_meets_sla": pred_meets,
+            "observed_meets_sla": obs_meets,
+            "false_safe": is_false_safe,
+            "status": (
+                "false_safe"
+                if is_false_safe
+                else ("both_meet_sla" if (pred_meets and obs_meets) else "safe_or_conservative")
+            ),
+        }
+        sla_checks[sla_name] = entry
+        if is_false_safe:
+            event = {
+                "sla": sla_name,
+                "metric": chosen["metric"],
+                "sla_ms": sla_limit,
+                "predicted_ms": pred,
+                "observed_ms": obs,
+            }
+            if report_label is not None:
+                event["report"] = report_label
+            false_safe_events.append(event)
+
+    return sla_checks, false_safe_events
+
+
+def compare_serving_latency_reports(
+    prediction: Mapping[str, Any],
+    observation: Mapping[str, Any],
+    *,
+    ttft_sla_ms: float | None = None,
+    tpot_sla_ms: float | None = None,
+) -> dict[str, Any]:
+    """Compare a serving schedule/latency prediction with a benchmark-serving report."""
+
+    ttft_sla = _positive_float_or_none("ttft_sla_ms", ttft_sla_ms)
+    tpot_sla = _positive_float_or_none("tpot_sla_ms", tpot_sla_ms)
+
+    pred_info = _extract_predicted_serving_latency(prediction)
+    obs_info = _extract_observed_serving_latency(observation)
+    pred_metrics = pred_info["metrics"]
+    obs_metrics = obs_info["metrics"]
+
+    metric_specs = (
+        ("ttft_p50_ms", "ms"),
+        ("ttft_p95_ms", "ms"),
+        ("tpot_p50_ms", "ms"),
+        ("tpot_p95_ms", "ms"),
+        ("output_tokens_per_second", "tokens/s"),
+        ("requests_per_second", "req/s"),
+    )
+    comparisons: list[dict[str, Any]] = []
+    by_metric: dict[str, dict[str, Any]] = {}
+    for metric_name, unit in metric_specs:
+        if metric_name not in pred_metrics or metric_name not in obs_metrics:
+            continue
+        p_val = float(pred_metrics[metric_name])
+        o_val = float(obs_metrics[metric_name])
+        signed_err = p_val - o_val
+        abs_err = abs(signed_err)
+        rel_err_pct = (abs_err / o_val * 100.0) if o_val > 0 else None
+        signed_rel_pct = (signed_err / o_val * 100.0) if o_val > 0 else None
+        row = {
+            "metric": metric_name,
+            "unit": unit,
+            "predicted": round(p_val, 6),
+            "observed": round(o_val, 6),
+            "signed_error": round(signed_err, 6),
+            "absolute_error": round(abs_err, 6),
+            "relative_error_percent": (
+                round(rel_err_pct, 4) if rel_err_pct is not None else None
+            ),
+            "signed_relative_error_percent": (
+                round(signed_rel_pct, 4) if signed_rel_pct is not None else None
+            ),
+        }
+        comparisons.append(row)
+        by_metric[metric_name] = row
+
+    if not comparisons:
+        raise CalibrationError(
+            "prediction and observation share no comparable serving latency metrics"
+        )
+
+    def _err(key: str) -> float | None:
+        item = by_metric.get(key)
+        return (
+            float(item["relative_error_percent"])
+            if item is not None and item["relative_error_percent"] is not None
+            else None
+        )
+
+    ttft_errs = [e for e in (_err("ttft_p50_ms"), _err("ttft_p95_ms")) if e is not None]
+    tpot_errs = [e for e in (_err("tpot_p50_ms"), _err("tpot_p95_ms")) if e is not None]
+    tp_errs = [
+        e
+        for e in (_err("output_tokens_per_second"), _err("requests_per_second"))
+        if e is not None
+    ]
+    all_errs = [
+        float(c["relative_error_percent"])
+        for c in comparisons
+        if c["relative_error_percent"] is not None
+    ]
+
+    sla_checks, false_safe_events = _evaluate_sla_checks(
+        by_metric,
+        ttft_sla_ms=ttft_sla,
+        tpot_sla_ms=tpot_sla,
+    )
+
+    return {
+        "schema_version": SERVING_LATENCY_COMPARISON_SCHEMA_VERSION,
+        "prediction_schema_version": pred_info["schema_version"],
+        "observation_schema_version": obs_info["schema_version"],
+        "prediction_reliability": pred_info["reliability"],
+        "comparisons": comparisons,
+        "summary": {
+            "metric_count": len(comparisons),
+            "ttft_p50_error_percent": _err("ttft_p50_ms"),
+            "ttft_p95_error_percent": _err("ttft_p95_ms"),
+            "max_ttft_error_percent": max(ttft_errs) if ttft_errs else None,
+            "tpot_p50_error_percent": _err("tpot_p50_ms"),
+            "tpot_p95_error_percent": _err("tpot_p95_ms"),
+            "max_tpot_error_percent": max(tpot_errs) if tpot_errs else None,
+            "output_tokens_per_second_error_percent": _err(
+                "output_tokens_per_second"
+            ),
+            "requests_per_second_error_percent": _err("requests_per_second"),
+            "max_throughput_error_percent": max(tp_errs) if tp_errs else None,
+            "max_relative_error_percent": max(all_errs) if all_errs else None,
+            "false_safe_count": len(false_safe_events),
+        },
+        "sla_checks": sla_checks,
+        "false_safe_events": false_safe_events,
+    }
+
+
+def verify_serving_latency_reports(
+    reports: Sequence[Mapping[str, Any]],
+    *,
+    labels: Sequence[str] | None = None,
+    max_ttft_error_percent: float = 30.0,
+    max_tpot_error_percent: float = 30.0,
+    max_throughput_error_percent: float = 30.0,
+    ttft_sla_ms: float | None = None,
+    tpot_sla_ms: float | None = None,
+    max_false_safe_count: int = 0,
+) -> dict[str, Any]:
+    """Verify serving latency comparison reports against error and SLA gates."""
+
+    if not reports:
+        raise CalibrationError("at least one serving latency comparison report is required")
+    if labels is not None and len(labels) != len(reports):
+        raise CalibrationError("labels and reports must have the same length")
+    _validate_percentage("max_ttft_error_percent", max_ttft_error_percent)
+    _validate_percentage("max_tpot_error_percent", max_tpot_error_percent)
+    _validate_percentage(
+        "max_throughput_error_percent", max_throughput_error_percent
+    )
+    ttft_sla = _positive_float_or_none("ttft_sla_ms", ttft_sla_ms)
+    tpot_sla = _positive_float_or_none("tpot_sla_ms", tpot_sla_ms)
+    if (
+        not isinstance(max_false_safe_count, int)
+        or isinstance(max_false_safe_count, bool)
+        or max_false_safe_count < 0
+    ):
+        raise CalibrationError(
+            "max_false_safe_count must be a non-negative integer"
+        )
+
+    ttft_errors: list[float] = []
+    tpot_errors: list[float] = []
+    throughput_errors: list[float] = []
+    false_safe_events: list[dict[str, Any]] = []
+    report_results: list[dict[str, Any]] = []
+
+    for index, report in enumerate(reports):
+        label = str(labels[index]) if labels is not None else f"report_{index}"
+        if report.get("schema_version") != SERVING_LATENCY_COMPARISON_SCHEMA_VERSION:
+            raise CalibrationError(
+                f"{label}: expected schema_version "
+                f"{SERVING_LATENCY_COMPARISON_SCHEMA_VERSION!r}"
+            )
+        raw_comps = report.get("comparisons")
+        if not isinstance(raw_comps, list) or not raw_comps:
+            raise CalibrationError(f"{label}: comparison report is empty")
+
+        by_metric = {
+            str(item["metric"]): item
+            for item in raw_comps
+            if isinstance(item, Mapping) and item.get("metric")
+        }
+        for key in ("ttft_p50_ms", "ttft_p95_ms"):
+            if key in by_metric and by_metric[key].get("relative_error_percent") is not None:
+                ttft_errors.append(float(by_metric[key]["relative_error_percent"]))
+        for key in ("tpot_p50_ms", "tpot_p95_ms"):
+            if key in by_metric and by_metric[key].get("relative_error_percent") is not None:
+                tpot_errors.append(float(by_metric[key]["relative_error_percent"]))
+        for key in ("output_tokens_per_second", "requests_per_second"):
+            if key in by_metric and by_metric[key].get("relative_error_percent") is not None:
+                throughput_errors.append(
+                    float(by_metric[key]["relative_error_percent"])
+                )
+
+        if ttft_sla is not None or tpot_sla is not None:
+            _, sla_events = _evaluate_sla_checks(
+                by_metric,
+                ttft_sla_ms=ttft_sla,
+                tpot_sla_ms=tpot_sla,
+                report_label=label,
+            )
+            false_safe_events.extend(sla_events)
+        else:
+            existing_fs = report.get("false_safe_events")
+            if isinstance(existing_fs, list):
+                for ev in existing_fs:
+                    if isinstance(ev, Mapping):
+                        false_safe_events.append({"report": label, **ev})
+
+        report_results.append(
+            {
+                "id": label,
+                "metric_count": len(raw_comps),
+                "prediction_reliability": report.get("prediction_reliability"),
+            }
+        )
+
+    max_ttft = max(ttft_errors) if ttft_errors else None
+    max_tpot = max(tpot_errors) if tpot_errors else None
+    max_tp = max(throughput_errors) if throughput_errors else None
+
+    failures: list[dict[str, Any]] = []
+    if max_ttft is not None and max_ttft > max_ttft_error_percent:
+        failures.append(
+            {
+                "gate": "max_ttft_error_percent",
+                "actual": max_ttft,
+                "maximum": max_ttft_error_percent,
+            }
+        )
+    if max_tpot is not None and max_tpot > max_tpot_error_percent:
+        failures.append(
+            {
+                "gate": "max_tpot_error_percent",
+                "actual": max_tpot,
+                "maximum": max_tpot_error_percent,
+            }
+        )
+    if max_tp is not None and max_tp > max_throughput_error_percent:
+        failures.append(
+            {
+                "gate": "max_throughput_error_percent",
+                "actual": max_tp,
+                "maximum": max_throughput_error_percent,
+            }
+        )
+    if len(false_safe_events) > max_false_safe_count:
+        failures.append(
+            {
+                "gate": "max_false_safe_count",
+                "actual": len(false_safe_events),
+                "maximum": max_false_safe_count,
+            }
+        )
+
+    return {
+        "schema_version": SERVING_LATENCY_VERIFICATION_SCHEMA_VERSION,
+        "status": "passed" if not failures else "failed",
+        "report_count": len(reports),
+        "thresholds": {
+            "max_ttft_error_percent": max_ttft_error_percent,
+            "max_tpot_error_percent": max_tpot_error_percent,
+            "max_throughput_error_percent": max_throughput_error_percent,
+            "ttft_sla_ms": ttft_sla,
+            "tpot_sla_ms": tpot_sla,
+            "max_false_safe_count": max_false_safe_count,
+        },
+        "metrics": {
+            "max_ttft_error_percent": max_ttft,
+            "max_tpot_error_percent": max_tpot,
+            "max_throughput_error_percent": max_tp,
+            "false_safe_count": len(false_safe_events),
+        },
+        "false_safe_events": false_safe_events,
+        "reports": report_results,
+        "failures": failures,
+    }
+
+
+def _print_serving_latency_comparison(report: Mapping[str, Any]) -> None:
+    summary = report["summary"]
+    print("FakeGPU serving latency calibration comparison")
+    print(f"  metrics compared: {summary['metric_count']}")
+    for row in report["comparisons"]:
+        err = row["relative_error_percent"]
+        err_text = f"{err:.2f}%" if err is not None else "n/a"
+        print(
+            f"  {row['metric']}: predicted={row['predicted']:.3f} {row['unit']}, "
+            f"observed={row['observed']:.3f} {row['unit']} (error={err_text})"
+        )
+    if summary["false_safe_count"]:
+        print(f"  SLA false-safe violations: {summary['false_safe_count']}")
+
+
+def _print_serving_latency_verification(report: Mapping[str, Any]) -> None:
+    metrics = report["metrics"]
+    print(f"FakeGPU serving latency verification: {report['status']}")
+    for key, label in (
+        ("max_ttft_error_percent", "max TTFT error"),
+        ("max_tpot_error_percent", "max TPOT error"),
+        ("max_throughput_error_percent", "max throughput error"),
+    ):
+        val = metrics.get(key)
+        print(
+            f"  {label}: {val:.2f}%" if val is not None else f"  {label}: n/a"
+        )
+    print(f"  SLA false-safe count: {metrics['false_safe_count']}")
+    for failure in report["failures"]:
+        print(f"  failed gate: {failure['gate']}")
+
+
 __all__ = [
     "BUNDLE_SCHEMA_VERSION",
     "COMPARISON_SCHEMA_VERSION",
+    "SERVING_LATENCY_COMPARISON_SCHEMA_VERSION",
+    "SERVING_LATENCY_VERIFICATION_SCHEMA_VERSION",
     "VERIFICATION_SCHEMA_VERSION",
     "CalibrationError",
     "build_workload_calibration_bundle",
     "compare_memory_reports",
+    "compare_serving_latency_reports",
     "main",
     "verify_calibration_reports",
+    "verify_serving_latency_reports",
 ]

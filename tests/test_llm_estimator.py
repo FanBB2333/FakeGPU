@@ -1866,13 +1866,14 @@ def test_vllm_runtime_rejects_unsupported_or_misplaced_options(
             **common,
             vllm_kv_cache_memory_bytes=1024,
         )
-    with pytest.raises(ServingPlanError, match="speculative decoding"):
-        estimate_serving_plan(
-            model_dir,
-            **common,
-            runtime="vllm",
-            draft_model_dir=draft_dir,
-        )
+    vllm_spec = estimate_serving_plan(
+        model_dir,
+        **common,
+        runtime="vllm",
+        draft_model_dir=draft_dir,
+    )
+    assert vllm_spec["speculative_decoding"]["enabled"] is True
+    assert vllm_spec["inputs"]["runtime"] == "vllm"
 
 
 def test_vllm_runtime_cli_reports_reserved_cache(

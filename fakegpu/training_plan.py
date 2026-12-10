@@ -74,6 +74,29 @@ def estimate_training_plan(
     simulate_allocator: bool = False,
     alloc_conf: str | None = None,
     device_memory_bytes: int | None = None,
+    estimate_time: bool = False,
+    profile: str | None = None,
+    model_dir: str | None = None,
+    model_config: Mapping[str, Any] | None = None,
+    tp: int = 1,
+    pp: int = 1,
+    cp: int = 1,
+    ep: int = 1,
+    pp_schedule: str = "1f1b",
+    pp_virtual_stages: int = 1,
+    cp_mode: str = "ring",
+    sequence_parallel: bool = False,
+    async_tp_overlap: float = 0.0,
+    activation_checkpointing_mode: str | None = None,
+    moe_imbalance_factor: float = 1.0,
+    sequence_length: int = 2048,
+    micro_batch_size: int = 1,
+    grad_accum_steps: int | None = None,
+    microbench: Mapping[str, Any] | str | None = None,
+    topology: Any | None = None,
+    platform: str | None = None,
+    inter_node_bandwidth_gbps: float | None = None,
+    gpus_per_node: int = 8,
 ) -> dict[str, Any]:
     """Estimate rank-local training memory from a normalized configuration.
 
@@ -111,6 +134,8 @@ def estimate_training_plan(
         )
     if not isinstance(simulate_allocator, bool):
         raise TrainingPlanError("simulate_allocator must be a boolean")
+    if not isinstance(estimate_time, bool):
+        raise TrainingPlanError("estimate_time must be a boolean")
     if alloc_conf is not None and not isinstance(alloc_conf, str):
         raise TrainingPlanError("alloc_conf must be a string")
     if device_memory_bytes is not None and (
@@ -472,6 +497,103 @@ def estimate_training_plan(
         )
         replay_result["capacity_source"] = capacity_source
         report["allocator_simulation"] = replay_result
+    if estimate_time:
+        if not profile:
+            raise TrainingPlanError("estimate_time requires a target GPU profile")
+        from .training_perf import (
+            TrainingPerfError,
+            estimate_training_step_performance,
+        )
+
+        # Resolve DP degree from world_size and 4D factors
+        non_dp = tp * pp * cp
+        if non_dp <= 0:
+            raise TrainingPlanError("tp, pp, and cp must be positive integers")
+        if ranks == 1 and non_dp > 1:
+            dp_degree = 1
+        elif ranks >= non_dp and ranks % non_dp == 0:
+            dp_degree = ranks // non_dp
+        else:
+            raise TrainingPlanError(
+                f"world_size ({ranks}) must be divisible by tp * pp * cp ({non_dp})"
+            )
+
+        # Map normalized framework/sharding strategy to training_perf sharding_strategy
+        if normalized.get("framework") == "deepspeed":
+            perf_sharding = {
+                0: "replicated",
+                1: "zero1",
+                2: "zero2",
+                3: "zero3",
+            }.get(zero_stage, "replicated")
+        elif strategy == "full_shard":
+            perf_sharding = "fsdp_full_shard"
+        elif strategy == "shard_grad_op":
+            perf_sharding = "fsdp_shard_grad_op"
+        elif strategy in _HYBRID_STRATEGIES:
+            perf_sharding = "fsdp_hybrid_shard"
+        else:
+            perf_sharding = "replicated"
+
+        perf_dtype = (
+            mixed_precision
+            if mixed_precision in {"bf16", "fp16", "fp8"}
+            else ("fp32" if parameter_element_bytes >= 4 else "bf16")
+        )
+        perf_ckpt = (
+            activation_checkpointing_mode
+            if activation_checkpointing_mode is not None
+            else ("full" if checkpointing else "none")
+        )
+        perf_grad_accum = (
+            grad_accum_steps
+            if grad_accum_steps is not None
+            else int(normalized.get("gradient_accumulation_steps", 1) or 1)
+        )
+        perf_model_kwargs: dict[str, Any] = {}
+        if model_dir is not None:
+            perf_model_kwargs["model_dir"] = model_dir
+        elif model_config is not None:
+            perf_model_kwargs["model_config"] = model_config
+        else:
+            est_params = max(1, parameter_bytes // max(1, parameter_element_bytes))
+            perf_model_kwargs["params_billion"] = max(0.01, est_params / 1e9)
+            if hidden_size is not None:
+                perf_model_kwargs["hidden_size"] = hidden_size
+
+        try:
+            report["performance"] = estimate_training_step_performance(
+                profile_id=profile,
+                **perf_model_kwargs,
+                dp=dp_degree,
+                tp=tp,
+                pp=pp,
+                cp=cp,
+                ep=ep,
+                sharding_strategy=perf_sharding,
+                hybrid_shard_group_size=(
+                    shard_group_size if perf_sharding == "fsdp_hybrid_shard" else None
+                ),
+                sequence_parallel=sequence_parallel,
+                async_tp_overlap=async_tp_overlap,
+                activation_checkpointing=perf_ckpt,
+                pp_schedule=pp_schedule,
+                pp_virtual_stages=pp_virtual_stages,
+                cp_mode=cp_mode,
+                moe_imbalance_factor=moe_imbalance_factor,
+                micro_batch_size=micro_batch_size,
+                grad_accum_steps=perf_grad_accum,
+                sequence_length=sequence_length,
+                dtype=perf_dtype,
+                optimizer=optimizer,
+                gpus_per_node=gpus_per_node,
+                topology=topology,
+                platform=platform,
+                inter_node_bandwidth_gbps=inter_node_bandwidth_gbps,
+                microbench=microbench,
+            )
+        except TrainingPerfError as exc:
+            raise TrainingPlanError(str(exc)) from exc
     return report
 
 
@@ -525,6 +647,101 @@ def main(argv: Sequence[str] | None = None) -> int:
             "(e.g. expandable_segments:True)."
         ),
     )
+    parser.add_argument(
+        "--estimate-time",
+        action="store_true",
+        help=(
+            "Estimate 4D distributed training step time, overlap schedule, and "
+            "MFU/HFU (requires --profile)."
+        ),
+    )
+    parser.add_argument(
+        "--profile",
+        help="Target GPU profile ID for --estimate-time (e.g. a100, h100, b200).",
+    )
+    parser.add_argument(
+        "--model-dir",
+        help="Optional Hugging Face model directory for --estimate-time architecture dimensions.",
+    )
+    parser.add_argument("--tp", type=int, default=1, help="Tensor parallelism degree for --estimate-time.")
+    parser.add_argument("--pp", type=int, default=1, help="Pipeline parallelism degree for --estimate-time.")
+    parser.add_argument("--cp", type=int, default=1, help="Context parallelism degree for --estimate-time.")
+    parser.add_argument("--ep", type=int, default=1, help="MoE expert parallelism degree for --estimate-time.")
+    parser.add_argument(
+        "--pp-schedule",
+        choices=["gpipe", "1f1b", "interleaved_1f1b", "zerobubble"],
+        default="1f1b",
+        help="Pipeline schedule for --estimate-time.",
+    )
+    parser.add_argument(
+        "--pp-virtual-stages",
+        type=int,
+        default=1,
+        help="Virtual pipeline stages for interleaved_1f1b.",
+    )
+    parser.add_argument(
+        "--cp-mode",
+        choices=["ring", "ulysses"],
+        default="ring",
+        help="Context parallelism communication mode for --estimate-time.",
+    )
+    parser.add_argument(
+        "--sequence-parallel",
+        action="store_true",
+        help="Enable Megatron-style sequence parallelism with TP.",
+    )
+    parser.add_argument(
+        "--async-tp-overlap",
+        type=float,
+        default=0.0,
+        help="Async TP GEMM-comm overlap fraction in [0.0, 1.0].",
+    )
+    parser.add_argument(
+        "--moe-imbalance-factor",
+        type=float,
+        default=1.0,
+        help="MoE EP straggler routing skew multiplier (>= 1.0).",
+    )
+    parser.add_argument(
+        "--sequence-length",
+        type=int,
+        default=2048,
+        help="Training sequence length in tokens for --estimate-time.",
+    )
+    parser.add_argument(
+        "--micro-batch-size",
+        type=int,
+        default=1,
+        help="Per-DP-rank micro-batch size for --estimate-time.",
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        help="Override gradient accumulation / micro-batch count for --estimate-time.",
+    )
+    parser.add_argument(
+        "--microbench-profile",
+        help="Optional fakegpu.microbench_profile.v1 JSON path for calibrated op timing.",
+    )
+    parser.add_argument(
+        "--topology",
+        help="Optional cluster topology JSON/TOML/YAML path for --estimate-time.",
+    )
+    parser.add_argument(
+        "--platform",
+        help="Optional host platform ID for --estimate-time intra-node links.",
+    )
+    parser.add_argument(
+        "--inter-node-bandwidth-gbps",
+        type=float,
+        help="Optional inter-node per-GPU bandwidth in Gbit/s per direction.",
+    )
+    parser.add_argument(
+        "--gpus-per-node",
+        type=int,
+        default=8,
+        help="GPUs per node for intra/inter-node placement under --estimate-time.",
+    )
     add_json_path_argument(parser)
     args = parser.parse_args(argv)
     try:
@@ -552,6 +769,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             hidden_size=args.hidden_size,
             simulate_allocator=args.simulate_allocator,
             alloc_conf=args.alloc_conf,
+            estimate_time=args.estimate_time,
+            profile=args.profile,
+            model_dir=args.model_dir,
+            tp=args.tp,
+            pp=args.pp,
+            cp=args.cp,
+            ep=args.ep,
+            pp_schedule=args.pp_schedule,
+            pp_virtual_stages=args.pp_virtual_stages,
+            cp_mode=args.cp_mode,
+            sequence_parallel=args.sequence_parallel,
+            async_tp_overlap=args.async_tp_overlap,
+            moe_imbalance_factor=args.moe_imbalance_factor,
+            sequence_length=args.sequence_length,
+            micro_batch_size=args.micro_batch_size,
+            grad_accum_steps=args.grad_accum_steps,
+            microbench=args.microbench_profile,
+            topology=args.topology,
+            platform=args.platform,
+            inter_node_bandwidth_gbps=args.inter_node_bandwidth_gbps,
+            gpus_per_node=args.gpus_per_node,
         )
         if args.json_path:
             emit_json_report(args.json_path, report, "Training plan")
@@ -1240,6 +1478,16 @@ def _print_report(report: Mapping[str, Any]) -> None:
             f"simulated reserved {int(sim['simulated_reserved_peak_bytes']) / 2**30:.3f} GiB "
             f"(+{int(sim['fragmentation_overhead_bytes']) / 2**30:.3f} GiB, "
             f"{sim['reliability']})"
+        )
+    if report.get("performance") is not None:
+        perf = report["performance"]
+        print(
+            "  step performance: "
+            f"{perf['step_time_ms']:.2f} ms/step, "
+            f"{perf['tokens_per_second_total']:.0f} tok/s total "
+            f"({perf['tokens_per_second_per_gpu']:.0f} tok/s/GPU), "
+            f"MFU {perf['mfu_percent']:.1f}%, HFU {perf['hfu_percent']:.1f}%, "
+            f"bottleneck={perf['bottleneck']} [{perf['reliability']}]"
         )
 
 

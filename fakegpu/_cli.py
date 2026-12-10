@@ -90,6 +90,7 @@ BUILTIN_COMMANDS: dict[str, CommandSpec] = {
     "analyze-kernel": CommandSpec(".kernel_analysis", "main"),
     "calibrate": CommandSpec(".calibration", "main"),
     "plan-training": CommandSpec(".training_plan", "main"),
+    "recommend-parallel": CommandSpec(".parallel_search", "main"),
     "estimate-finetune": CommandSpec(".finetune_cli", "main"),
     "probe-finetune": CommandSpec(".finetune_cli", "probe_main"),
     "profile-finetune-data": CommandSpec(".finetune_data_cli", "main"),

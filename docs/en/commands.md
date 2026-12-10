@@ -70,7 +70,8 @@ output is written atomically and reproducibly.
 
 | Command | Purpose |
 |---|---|
-| `fakegpu plan-training` | Normalize distributed training configs and estimate rank memory |
+| `fakegpu plan-training` | Normalize distributed training configs and estimate rank memory and optional 4D step time |
+| `fakegpu recommend-parallel` | Search legal 4D parallel training configs, filter OOMs, and emit Pareto-ranked recommendations with draft DeepSpeed/FSDP configs |
 | `fakegpu simulate-topology` | Model collective routes and link contention |
 | `fakegpu replay-trace` | Summarize compute, communication, wait, and memory timelines |
 | `fakegpu coordinator` | Manage the distributed simulation coordinator |

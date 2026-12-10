@@ -69,7 +69,8 @@
 
 | 命令 | 用途 |
 |---|---|
-| `fakegpu plan-training` | 统一分布式训练配置并估算单 rank 显存 |
+| `fakegpu plan-training` | 统一分布式训练配置并估算单 rank 显存与可选 4D 步耗时 |
+| `fakegpu recommend-parallel` | 自动搜索合法 4D 并行训练配置、过滤 OOM 并输出帕累托最优推荐与 DeepSpeed/FSDP 配置草稿 |
 | `fakegpu simulate-topology` | 模拟 collective 路由和链路竞争 |
 | `fakegpu replay-trace` | 汇总计算、通信、等待和显存时间线 |
 | `fakegpu coordinator` | 管理分布式模拟 coordinator |
