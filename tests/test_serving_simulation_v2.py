@@ -16,7 +16,6 @@ from fakegpu._serving_latency import (
     expected_speculative_accepted_tokens,
 )
 from fakegpu._serving_parallel import (
-    build_serving_parallel_plan,
     estimate_serving_communication,
     estimate_vllm_cudagraph_memory,
 )
@@ -27,15 +26,12 @@ from fakegpu._serving_simulator import (
 from fakegpu.calibration import (
     SERVING_LATENCY_COMPARISON_SCHEMA_VERSION,
     SERVING_LATENCY_VERIFICATION_SCHEMA_VERSION,
-    compare_serving_latency_reports,
     main as calibrate_main,
-    verify_serving_latency_reports,
 )
 from fakegpu.microbench import build_synthetic_microbench_profile
 from fakegpu.serving_plan import (
     ServingPlanError,
     estimate_serving_plan,
-    estimate_serving_request_set,
     main as serving_main,
 )
 

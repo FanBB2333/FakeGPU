@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import importlib.util
 import json
 import os
@@ -340,3 +339,27 @@ def test_mempool_and_use_mem_pool(tmp_path: Path) -> None:
     assert results["live_bytes_inside"] >= 512 * 512 * 4
     assert results["snapshot_is_list"] is True
     assert results["live_after_del"] == 0
+
+
+def test_pinned_pool_deferred_release_allows_host_pointer_reuse() -> None:
+    from fakegpu._allocator import _DeviceMemoryTracker
+
+    tracker = _DeviceMemoryTracker([1 << 30])
+    pool_id = tracker.create_pool(pin_allocations=True)
+    tracker.enter_pool(0, pool_id, pin_allocations=True)
+    # Allocate at pointer P, release while pinned (deferred), then reuse P.
+    raw_ptr = 0x12340000
+    assert tracker.allocate(raw_ptr, 1024 * 1024, 0) is True
+    tracker.release(raw_ptr)
+    assert tracker.allocate(raw_ptr, 1024 * 1024, 0) is True
+    tracker.release(raw_ptr)
+    tracker.exit_pool(0, pool_id)
+
+    stats = tracker.pool_stats(pool_id)
+    assert stats["live_allocations"] == 2
+    assert stats["deferred_releases"] == 2
+    assert stats["live_bytes"] == 2 * 1024 * 1024
+    assert tracker.memory_allocated(0) >= 2 * 1024 * 1024
+
+    tracker.release_pool(pool_id)
+    assert tracker.memory_allocated(0) == 0

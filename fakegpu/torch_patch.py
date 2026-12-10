@@ -529,7 +529,19 @@ def _simulated_cuda_device_index(tensor: Any) -> int | None:
     target = _unwrap_dtensor_local(tensor)
     if isinstance(target, fake_cls):
         return int(target.device_index)
+    is_dtensor = target is not tensor
+    if is_dtensor:
+        tracker = _memory_tracker
+        if tracker is not None:
+            dp = _tensor_storage_pointer(target)
+            if dp is not None:
+                tracked_dev = tracker.allocation_device(int(dp))
+                if tracked_dev is not None:
+                    return tracked_dev
     mesh = getattr(tensor, "device_mesh", None)
+    if mesh is None:
+        spec = getattr(tensor, "_spec", None)
+        mesh = getattr(spec, "mesh", None) if spec is not None else None
     if mesh is not None and getattr(mesh, "device_type", None) == "cuda":
         return int(upstream._CURRENT_DEVICE)
     return None
@@ -3735,43 +3747,43 @@ def _install_fsdp2_dtensor_memory_tracking(
     """Fix FSDP2 DTensor device reporting and sharded param/optimizer accounting."""
 
     fake_cls = upstream.FakeCudaTensor
-    try:
-        from torch.distributed.tensor import DTensor
-    except ImportError:
+    dtensor_classes: list[type] = []
+    for mod_name in ("torch.distributed.tensor", "torch.distributed._tensor"):
         try:
-            from torch.distributed._tensor import DTensor
+            mod = importlib.import_module(mod_name)
         except ImportError:
-            DTensor = None
+            continue
+        cls = getattr(mod, "DTensor", None)
+        if cls is not None and cls not in dtensor_classes:
+            dtensor_classes.append(cls)
 
-    if DTensor is not None and not getattr(
-        DTensor, "_fakegpu_device_patched", False
-    ):
-        orig_device = torch_mod.Tensor.device
-        orig_is_cuda = torch_mod.Tensor.is_cuda
-        orig_get_device = torch_mod.Tensor.get_device
+    orig_device = torch_mod.Tensor.device
+    orig_is_cuda = torch_mod.Tensor.is_cuda
+    orig_get_device = torch_mod.Tensor.get_device
 
-        def _dtensor_device(self: Any) -> Any:
-            local = getattr(self, "_local_tensor", None)
-            if isinstance(local, fake_cls):
-                return local.device
-            return orig_device.__get__(self, type(self))
+    def _dtensor_device(self: Any) -> Any:
+        device_index = _simulated_cuda_device_index(self)
+        if device_index is not None:
+            return torch_mod.device("cuda", int(device_index))
+        return orig_device.__get__(self, type(self))
 
-        def _dtensor_is_cuda(self: Any) -> bool:
-            local = getattr(self, "_local_tensor", None)
-            if isinstance(local, fake_cls):
-                return True
-            return bool(orig_is_cuda.__get__(self, type(self)))
+    def _dtensor_is_cuda(self: Any) -> bool:
+        if _simulated_cuda_device_index(self) is not None:
+            return True
+        return bool(orig_is_cuda.__get__(self, type(self)))
 
-        def _dtensor_get_device(self: Any) -> int:
-            local = getattr(self, "_local_tensor", None)
-            if isinstance(local, fake_cls):
-                return int(local.device_index)
-            return int(orig_get_device(self))
+    def _dtensor_get_device(self: Any) -> int:
+        device_index = _simulated_cuda_device_index(self)
+        if device_index is not None:
+            return int(device_index)
+        return int(orig_get_device(self))
 
-        DTensor.device = property(_dtensor_device)
-        DTensor.is_cuda = property(_dtensor_is_cuda)
-        DTensor.get_device = _dtensor_get_device
-        DTensor._fakegpu_device_patched = True
+    for dtensor_cls in dtensor_classes:
+        if not getattr(dtensor_cls, "_fakegpu_device_patched", False):
+            dtensor_cls.device = property(_dtensor_device)
+            dtensor_cls.is_cuda = property(_dtensor_is_cuda)
+            dtensor_cls.get_device = _dtensor_get_device
+            dtensor_cls._fakegpu_device_patched = True
 
     def _mark_sharded_module(module: Any) -> None:
         if isinstance(module, (list, tuple)):

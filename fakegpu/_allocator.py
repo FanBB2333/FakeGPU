@@ -2316,7 +2316,19 @@ class _DeviceMemoryTracker:
             rec = self._allocs.get(data_ptr)
             pool_id = int(rec.get("mem_pool_id", 0)) if rec else 0
             if pool_id and pool_id in self._pinned_pools:
-                self._pool_pending_releases.setdefault(pool_id, set()).add(data_ptr)
+                # Re-key deferred pinned-pool entries onto a fresh negative
+                # synthetic pointer so immediate OS heap reuse of ``data_ptr``
+                # (common on macOS) does not collide with the pinned block.
+                rec = self._allocs.pop(data_ptr)
+                deferred_ptr = self._next_synthetic_data_ptr
+                self._next_synthetic_data_ptr -= 1
+                self._allocs[deferred_ptr] = rec
+                pool_ptrs = self._pool_ptrs.setdefault(pool_id, set())
+                pool_ptrs.discard(data_ptr)
+                pool_ptrs.add(deferred_ptr)
+                self._pool_pending_releases.setdefault(pool_id, set()).add(
+                    deferred_ptr
+                )
                 return
             self._release_now(data_ptr)
 
@@ -2431,6 +2443,11 @@ class _DeviceMemoryTracker:
         rec = self._allocs.pop(data_ptr, None)
         if not rec:
             return
+        pool_id = int(rec.get("mem_pool_id", 0))
+        if pool_id:
+            pool_ptrs = self._pool_ptrs.get(pool_id)
+            if pool_ptrs is not None:
+                pool_ptrs.discard(data_ptr)
         dev = rec["device"]
         nbytes = rec["bytes"]
         category = str(rec.get("category") or "unknown")
@@ -2535,7 +2552,7 @@ class _DeviceMemoryTracker:
                 self._held_saved_raw_ptrs.pop(raw_data_ptr, None)
                 if raw_data_ptr in self._pending_saved_releases:
                     self._pending_saved_releases.remove(raw_data_ptr)
-                    self._release_now(raw_data_ptr)
+                    self.release(raw_data_ptr)
                 return
 
             existing = self._synthetic_saved_raw_ptrs.get(raw_data_ptr)
@@ -2552,6 +2569,13 @@ class _DeviceMemoryTracker:
     def has_allocation(self, data_ptr: int) -> bool:
         with self._lock:
             return int(data_ptr) in self._allocs
+
+    def allocation_device(self, data_ptr: int) -> int | None:
+        with self._lock:
+            rec = self._allocs.get(int(data_ptr))
+            if rec is None:
+                return None
+            return int(rec["device"])
 
     # -- statistics ------------------------------------------------------------
 

@@ -308,9 +308,9 @@ def main():
                     "absolute_tolerance": atol,
                 }
             )
-        # Strict unsupported integer GEMM must reject and preserve the output.
-        integer_output = (ct.c_int8 * 1)(91)
-        integer_input = (ct.c_int8 * 1)(2)
+        # Strict unsupported integer GEMM (CUDA_R_8U = 8) must reject and preserve the output.
+        integer_output = (ct.c_uint8 * 1)(91)
+        integer_input = (ct.c_uint8 * 1)(2)
         status = gemm(
             handle,
             0,
@@ -320,14 +320,14 @@ def main():
             1,
             ct.byref(one),
             integer_input,
-            3,
+            8,
             1,
             integer_input,
-            3,
+            8,
             1,
             ct.byref(zero),
             integer_output,
-            3,
+            8,
             1,
             68,
             -1,

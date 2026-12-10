@@ -35,7 +35,6 @@ from .structured_io import load_mapping, write_json
 from .topology import (
     Topology,
     TopologyError,
-    simulate_collective,
     simulate_point_to_point,
 )
 

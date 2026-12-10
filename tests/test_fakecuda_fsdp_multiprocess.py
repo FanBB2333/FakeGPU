@@ -483,3 +483,31 @@ def test_multiprocess_fsdp2_sharding_numerical_and_memory(
         for got_w, want_w in zip(ranks[r]["weights_head"], ref_weights):
             assert got_w == pytest.approx(want_w, abs=1e-5)
     assert ranks[0]["weights_head"] == ranks[1]["weights_head"]
+
+
+def test_dtensor_with_unwrapped_cpu_local_tensor_reports_cuda_device(
+    tmp_path: Path,
+) -> None:
+    """PyTorch 2.10+ C++ DTensor.__new__ strips FakeCudaTensor from _local_tensor;
+    device queries must still resolve to the simulated CUDA device via mesh/tracker.
+    """
+    results = _run_subprocess(
+        tmp_path,
+        """
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import DTensor, Shard
+
+        dist.init_process_group("nccl", world_size=1, rank=0)
+        torch.cuda.set_device(2)
+        mesh = DeviceMesh("cuda", [0])
+        plain_cpu_local = torch.zeros(4, 4, dtype=torch.float32)
+        dt = DTensor.from_local(plain_cpu_local, mesh, [Shard(0)])
+        results["device"] = str(dt.device)
+        results["is_cuda"] = bool(dt.is_cuda)
+        results["get_device"] = int(dt.get_device())
+        dist.destroy_process_group()
+        """,
+    )
+    assert results["device"] == "cuda:2"
+    assert results["is_cuda"] is True
+    assert results["get_device"] == 2

@@ -187,7 +187,7 @@ def _measure_hbm_bandwidth_curve(
         dst = torch_module.empty((numel,), dtype=torch_module.float32, device=device)
         src.fill_(1.0)
 
-        def _copy() -> None:
+        def _copy(src: Any = src, dst: Any = dst) -> None:
             dst.copy_(src)
 
         inner = 10 if actual_bytes <= 1_048_576 else 3
@@ -253,7 +253,13 @@ def _measure_gemm_grid(
                     scale_a = torch_module.ones((1,), dtype=torch_module.float32, device=device)
                     scale_b = torch_module.ones((1,), dtype=torch_module.float32, device=device)
 
-                    def _run_mm() -> None:
+                    def _run_mm(
+                        a: Any = a,
+                        b: Any = b,
+                        scale_a: Any = scale_a,
+                        scale_b: Any = scale_b,
+                        scaled_mm: Any = scaled_mm,
+                    ) -> None:
                         scaled_mm(a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=torch_module.bfloat16)
                 elif dtype == "int8":
                     a = torch_module.ones((m, k), dtype=torch_dtype, device=device)
@@ -262,13 +268,13 @@ def _measure_gemm_grid(
                     if int_mm is None:
                         raise RuntimeError("torch._int_mm unavailable for int8")
 
-                    def _run_mm() -> None:
+                    def _run_mm(a: Any = a, b: Any = b, int_mm: Any = int_mm) -> None:
                         int_mm(a, b)
                 else:
                     a = torch_module.randn((m, k), dtype=torch_dtype, device=device)
                     b = torch_module.randn((k, n), dtype=torch_dtype, device=device)
 
-                    def _run_mm() -> None:
+                    def _run_mm(a: Any = a, b: Any = b) -> None:
                         torch_module.matmul(a, b)
 
                 inner = 5 if (m * n * k) <= 16_777_216 else 2
@@ -336,8 +342,8 @@ def _measure_attention_efficiency(
             k_p = torch_module.randn((b_p, h_p, s_p, d_p), dtype=torch_dtype, device=device)
             v_p = torch_module.randn((b_p, h_p, s_p, d_p), dtype=torch_dtype, device=device)
 
-            def _run_prefill() -> None:
-                sdpa(q_p, k_p, v_p, is_causal=True)
+            def _run_prefill(q: Any = q_p, k: Any = k_p, v: Any = v_p) -> None:
+                sdpa(q, k, v, is_causal=True)
 
             prefill_us = _time_cuda_callable_us(
                 torch_module,
@@ -352,7 +358,7 @@ def _measure_attention_efficiency(
             v_tiny = torch_module.randn((1, 4, 16, 64), dtype=torch_dtype, device=device)
             prefill_overhead_us = _time_cuda_callable_us(
                 torch_module,
-                lambda: sdpa(q_tiny, k_tiny, v_tiny, is_causal=True),
+                lambda q=q_tiny, k=k_tiny, v=v_tiny: sdpa(q, k, v, is_causal=True),
                 warmup=2,
                 repetitions=repetitions,
                 inner_iters=5,
@@ -373,8 +379,8 @@ def _measure_attention_efficiency(
             k_d = torch_module.randn((b_d, h_d, s_kv, d_d), dtype=torch_dtype, device=device)
             v_d = torch_module.randn((b_d, h_d, s_kv, d_d), dtype=torch_dtype, device=device)
 
-            def _run_decode() -> None:
-                sdpa(q_d, k_d, v_d, is_causal=False)
+            def _run_decode(q: Any = q_d, k: Any = k_d, v: Any = v_d) -> None:
+                sdpa(q, k, v, is_causal=False)
 
             decode_us = _time_cuda_callable_us(
                 torch_module,
@@ -388,7 +394,7 @@ def _measure_attention_efficiency(
             v_dt = torch_module.randn((1, 4, 16, 64), dtype=torch_dtype, device=device)
             decode_overhead_us = _time_cuda_callable_us(
                 torch_module,
-                lambda: sdpa(q_dt, k_dt, v_dt, is_causal=False),
+                lambda q=q_dt, k=k_dt, v=v_dt: sdpa(q, k, v, is_causal=False),
                 warmup=2,
                 repetitions=repetitions,
                 inner_iters=5,

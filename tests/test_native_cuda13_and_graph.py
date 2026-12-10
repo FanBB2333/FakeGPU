@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ctypes as ct
 import os
 import subprocess
 import sys

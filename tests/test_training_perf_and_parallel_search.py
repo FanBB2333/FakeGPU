@@ -15,7 +15,6 @@ import pytest
 from fakegpu.microbench import build_synthetic_microbench_profile
 from fakegpu.parallel_search import (
     SCHEMA_VERSION as RECOMMEND_SCHEMA_VERSION,
-    ParallelSearchError,
     recommend_parallel_strategies,
 )
 from fakegpu.performance_model import profile_roofline
