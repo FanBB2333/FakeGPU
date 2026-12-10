@@ -90,6 +90,14 @@ def main(argv: list[str] | None = None) -> int:
             "'fakegpu platform list'. Equivalent to setting $FAKEGPU_PLATFORM."
         ),
     )
+    parser.add_argument(
+        "--cuda-abi",
+        choices=["auto", "12", "13"],
+        help=(
+            "CUDA runtime/cuBLAS ABI soname set to preload on Linux (12, 13, or auto). "
+            "Equivalent to setting $FAKEGPU_CUDA_ABI."
+        ),
+    )
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to run")
 
     ns = parser.parse_args(argv)
@@ -117,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
             device_count=ns.device_count,
             devices=ns.devices,
             platform=ns.platform,
+            cuda_abi=ns.cuda_abi,
+            executable=cmd[0],
         )
     except PlatformError as exc:
         parser.error(str(exc))

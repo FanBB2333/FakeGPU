@@ -2158,6 +2158,11 @@ class _DeviceMemoryTracker:
         self._synthetic_saved_raw_ptrs: dict[int, dict[str, int]] = {}
         self._held_saved_raw_ptrs: dict[int, int] = {}
         self._pending_saved_releases: set[int] = set()
+        self._next_pool_id = 1
+        self._pool_stacks: list[list[int]] = [[] for _ in per_device_bytes]
+        self._pinned_pools: set[int] = set()
+        self._pool_ptrs: dict[int, set[int]] = {}
+        self._pool_pending_releases: dict[int, set[int]] = {}
 
         self._config = _AllocatorConfig()
         # A malformed allocator config fails CUDA initialization in torch;
@@ -2268,6 +2273,11 @@ class _DeviceMemoryTracker:
             )
             meta["stage"] = stage
             block_bytes = block.size if block is not None else 0
+            pool_id = (
+                self._pool_stacks[device][-1]
+                if self._pool_stacks[device]
+                else 0
+            )
             self._allocs[data_ptr] = {
                 "device": device,
                 "bytes": nbytes,
@@ -2276,8 +2286,11 @@ class _DeviceMemoryTracker:
                 "pool": (
                     "small" if block is not None and block.pool.is_small else "large"
                 ),
+                "mem_pool_id": pool_id,
                 "_block": block,
             }
+            if pool_id:
+                self._pool_ptrs.setdefault(pool_id, set()).add(data_ptr)
             category = str(meta.get("category") or "unknown")
             categories = self._current_bytes_by_category[device]
             categories[category] = categories.get(category, 0) + nbytes
@@ -2300,7 +2313,119 @@ class _DeviceMemoryTracker:
             if self._held_saved_raw_ptrs.get(data_ptr, 0) > 0:
                 self._pending_saved_releases.add(data_ptr)
                 return
+            rec = self._allocs.get(data_ptr)
+            pool_id = int(rec.get("mem_pool_id", 0)) if rec else 0
+            if pool_id and pool_id in self._pinned_pools:
+                self._pool_pending_releases.setdefault(pool_id, set()).add(data_ptr)
+                return
             self._release_now(data_ptr)
+
+    def create_pool(self, *, pin_allocations: bool = False) -> int:
+        """Create a private memory pool id (for MemPool and CUDAGraph)."""
+        with self._lock:
+            pool_id = self._next_pool_id
+            self._next_pool_id += 1
+            self._pool_ptrs.setdefault(pool_id, set())
+            if pin_allocations:
+                self._pinned_pools.add(pool_id)
+            return pool_id
+
+    def active_pool(self, device: int) -> int:
+        with self._lock:
+            if not self._valid(device) or not self._pool_stacks[device]:
+                return 0
+            return self._pool_stacks[device][-1]
+
+    def enter_pool(
+        self,
+        device: int,
+        pool_id: int,
+        *,
+        pin_allocations: bool = False,
+    ) -> None:
+        with self._lock:
+            if not self._valid(device):
+                return
+            pool_id = int(pool_id)
+            self._pool_ptrs.setdefault(pool_id, set())
+            if pin_allocations:
+                self._pinned_pools.add(pool_id)
+            self._pool_stacks[device].append(pool_id)
+
+    def exit_pool(self, device: int, pool_id: int | None = None) -> None:
+        with self._lock:
+            if not self._valid(device) or not self._pool_stacks[device]:
+                return
+            if pool_id is None:
+                self._pool_stacks[device].pop()
+                return
+            pool_id = int(pool_id)
+            stack = self._pool_stacks[device]
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx] == pool_id:
+                    stack.pop(idx)
+                    break
+
+    def release_pool(self, pool_id: int) -> None:
+        """Unpin a private pool and flush any deferred releases."""
+        with self._lock:
+            pool_id = int(pool_id)
+            self._pinned_pools.discard(pool_id)
+            pending = self._pool_pending_releases.pop(pool_id, set())
+            for ptr in list(pending):
+                self._release_now(ptr)
+            self._pool_ptrs.pop(pool_id, None)
+
+    def pool_stats(self, pool_id: int) -> dict[str, int]:
+        with self._lock:
+            pool_id = int(pool_id)
+            ptrs = self._pool_ptrs.get(pool_id, set())
+            live_bytes = 0
+            live_block_bytes = 0
+            live_count = 0
+            for ptr in ptrs:
+                rec = self._allocs.get(ptr)
+                if rec is not None:
+                    live_count += 1
+                    live_bytes += int(rec["bytes"])
+                    live_block_bytes += int(rec.get("block_bytes", 0))
+            return {
+                "pool_id": pool_id,
+                "live_allocations": live_count,
+                "live_bytes": live_bytes,
+                "live_block_bytes": live_block_bytes,
+                "deferred_releases": len(self._pool_pending_releases.get(pool_id, ())),
+                "pinned": int(pool_id in self._pinned_pools),
+            }
+
+    def allocate_synthetic(
+        self,
+        nbytes: int,
+        device: int,
+        *,
+        category: str,
+        source: str,
+        stream: int | None = None,
+    ) -> int:
+        """Allocate tracked synthetic memory (e.g. DDP buckets, NCCL buffers)."""
+        with self._lock:
+            nbytes = max(0, int(nbytes))
+            if nbytes == 0 or not self._valid(device):
+                return 0
+            key = self._next_synthetic_data_ptr
+            self._next_synthetic_data_ptr -= 1
+            self.allocate(
+                key,
+                nbytes,
+                device,
+                metadata={
+                    "category": category,
+                    "source": source,
+                    "synthetic": True,
+                },
+                stream=stream,
+            )
+            return key
 
     def _release_now(self, data_ptr: int) -> None:
         rec = self._allocs.pop(data_ptr, None)

@@ -1084,6 +1084,44 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     add_json_path_argument(verify_parser)
 
+    microbench_parser = subparsers.add_parser(
+        "microbench",
+        help=(
+            "Collect a privacy-redacted hardware microbench calibration profile "
+            "(or build a synthetic baseline with --synthetic)."
+        ),
+    )
+    microbench_parser.add_argument(
+        "--target-profile",
+        required=True,
+        help="Target FakeGPU profile ID (e.g. a100, h100, b200).",
+    )
+    microbench_parser.add_argument(
+        "--dtypes",
+        default="bf16,fp16,fp32,fp8",
+        help="Comma-separated precision list (default: bf16,fp16,fp32,fp8).",
+    )
+    microbench_parser.add_argument(
+        "--include-comm",
+        action="store_true",
+        help="Include distributed collective bus-bandwidth curves.",
+    )
+    microbench_parser.add_argument(
+        "--repetitions",
+        type=int,
+        default=5,
+        help="Timed repetitions per microbenchmark point (default: 5).",
+    )
+    microbench_parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        help=(
+            "Generate an offline modeled baseline profile without CUDA "
+            "(explicitly tagged synthetic_profile_baseline)."
+        ),
+    )
+    add_json_path_argument(microbench_parser)
+
     return parser
 
 
@@ -1114,6 +1152,18 @@ def _dispatch(
         from .phase_memory_cli import ACTIONS, dispatch
         if args.action in ACTIONS:
             return dispatch(args)
+        if args.action == "microbench":
+            from .microbench import run_microbench
+
+            report = run_microbench(
+                target_profile=args.target_profile,
+                dtypes=args.dtypes,
+                include_comm=args.include_comm,
+                repetitions=args.repetitions,
+                synthetic=args.synthetic,
+            )
+            _emit(args, report, "Microbench profile", _print_microbench_profile)
+            return 0
         if args.action == "sample-transformers":
             plan_path = _serving_sample_plan_path(args.plan)
             plan = load_mapping(plan_path)
@@ -1828,6 +1878,30 @@ def _print_verification(report: Mapping[str, Any]) -> None:
     )
     for failure in report["failures"]:
         print(f"  failed gate: {failure['gate']}")
+
+
+def _print_microbench_profile(report: Mapping[str, Any]) -> None:
+    hw = report["hardware_identity"]
+    launch = report["kernel_launch_overhead_us"]
+    prov = report["provenance"]
+    peak_hbm = max(
+        (float(item["effective_gbps"]) for item in report["hbm_bandwidth_curve"]),
+        default=0.0,
+    )
+    dtypes = sorted(report["gemm_efficiency_grid"].keys())
+    print("FakeGPU hardware microbench profile")
+    print(f"  target profile: {hw['target_profile']} ({hw['architecture']})")
+    print(
+        f"  compute capability: {hw['compute_capability'][0]}.{hw['compute_capability'][1]}"
+    )
+    print(f"  calibration mode: {prov['calibration_mode']}")
+    print(f"  reliability: {prov['reliability_label']}")
+    print(
+        f"  launch overhead: eager={launch['eager_median']:.2f} us, "
+        f"cudagraph={launch['cudagraph_median']:.2f} us"
+    )
+    print(f"  saturated HBM bandwidth: {peak_hbm:.1f} GB/s")
+    print(f"  GEMM dtypes: {', '.join(dtypes)}")
 
 
 __all__ = [

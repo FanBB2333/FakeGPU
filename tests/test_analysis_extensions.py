@@ -1783,6 +1783,14 @@ def test_trace_replay_deduplicates_fused_operator_profile_summary() -> None:
                         "dtype": "bf16",
                     },
                 },
+                {
+                    "ph": "X",
+                    "name": "softmax",
+                    "pid": 1,
+                    "ts": 1,
+                    "dur": 2,
+                    "args": {"fusion_id": "f0", "shape": [2, 8], "dtype": "bf16"},
+                },
             ]
         },
         operator_profiles=[
@@ -1801,9 +1809,12 @@ def test_trace_replay_deduplicates_fused_operator_profile_summary() -> None:
     )
 
     summary = report["operator_profile_summary"]
-    assert summary["matched_event_count"] == 1
-    assert summary["matched_profiles"] == {"fused-attention": 1}
-    assert summary["modeled_totals"]["workspace_bytes"] == 256
+    assert [(event["rank"], event["name"]) for event in report["events"]] == [
+        (0, "fused_attention"), (1, "softmax"),
+    ]
+    assert summary["matched_event_count"] == 2
+    assert summary["matched_profiles"] == {"fused-attention": 1, "softmax": 1}
+    assert summary["modeled_totals"]["workspace_bytes"] == 288
 
 
 def test_trace_replay_resilience_uses_token_boundaries() -> None:

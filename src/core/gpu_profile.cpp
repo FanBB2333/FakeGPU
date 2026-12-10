@@ -578,6 +578,9 @@ std::optional<GpuDataType> cuda_dtype_to_gpu_dtype(int cuda_data_type) {
         case 2:  return GpuDataType::FP16;   // CUDA_R_16F
         case 14: return GpuDataType::BF16;   // CUDA_R_16BF
         case 3:  return GpuDataType::INT8;   // CUDA_R_8I
+        case 28: // CUDA_R_8F_E4M3
+        case 29: // CUDA_R_8F_E5M2
+            return GpuDataType::FP8;
         case 16: // CUDA_R_4I
         case 17: // CUDA_R_4U
         case 18: // CUDA_C_4I

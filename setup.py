@@ -34,6 +34,8 @@ else:
         "libnccl.so.2",
         "libcublas.so.12",
         "libcudart.so.12",
+        "libcublas.so.13",
+        "libcudart.so.13",
         "libcuda.so.1",
         "libnvidia-ml.so.1",
         # nvitop loads CDLL("libcudart.so") on Linux.
@@ -45,6 +47,7 @@ _REQUIRED_CMAKE_TARGETS = (
     "fake_cuda",
     "fake_cudart",
     "fake_cublas",
+    *(("fake_cudart13", "fake_cublas13") if sys.platform != "darwin" else ()),
     "fake_nccl",
     "fakegpu_coordinator",
 )

@@ -9,11 +9,21 @@ typedef struct __half {
 } __half;
 #endif
 
-// cuBLAS shipped with CUDA 12.0, the runtime version FakeGPU reports.
+// cuBLAS version follows the compiled CUDA ABI (12.0.1 for .so.12, 13.0.0 for .so.13).
 // The encoding is the one in cublas_api.h.
+#ifndef FAKEGPU_CUDA_ABI_VERSION
+#define FAKEGPU_CUDA_ABI_VERSION 12
+#endif
+
+#if FAKEGPU_CUDA_ABI_VERSION >= 13
+#define CUBLAS_VER_MAJOR 13
+#define CUBLAS_VER_MINOR 0
+#define CUBLAS_VER_PATCH 0
+#else
 #define CUBLAS_VER_MAJOR 12
 #define CUBLAS_VER_MINOR 0
 #define CUBLAS_VER_PATCH 1
+#endif
 #define CUBLAS_VERSION (CUBLAS_VER_MAJOR * 10000 + CUBLAS_VER_MINOR * 100 + CUBLAS_VER_PATCH)
 
 #ifdef __cplusplus
@@ -83,6 +93,42 @@ typedef enum {
     CUBLAS_TF32_TENSOR_OP_MATH = 3,
     CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION = 16
 } cublasMath_t;
+
+// CUDA data types (aligned with NVIDIA library_types.h).
+#ifndef __LIBRARY_TYPES_H__
+typedef enum cudaDataType_t {
+    CUDA_R_16F = 2,
+    CUDA_C_16F = 6,
+    CUDA_R_16BF = 14,
+    CUDA_C_16BF = 15,
+    CUDA_R_32F = 0,
+    CUDA_C_32F = 4,
+    CUDA_R_64F = 1,
+    CUDA_C_64F = 5,
+    CUDA_R_4I = 16,
+    CUDA_C_4I = 17,
+    CUDA_R_4U = 18,
+    CUDA_C_4U = 19,
+    CUDA_R_8I = 3,
+    CUDA_C_8I = 7,
+    CUDA_R_8U = 8,
+    CUDA_C_8U = 9,
+    CUDA_R_16I = 20,
+    CUDA_C_16I = 21,
+    CUDA_R_16U = 22,
+    CUDA_C_16U = 23,
+    CUDA_R_32I = 10,
+    CUDA_C_32I = 11,
+    CUDA_R_32U = 12,
+    CUDA_C_32U = 13,
+    CUDA_R_64I = 24,
+    CUDA_C_64I = 25,
+    CUDA_R_64U = 26,
+    CUDA_C_64U = 27,
+    CUDA_R_8F_E4M3 = 28,
+    CUDA_R_8F_E5M2 = 29
+} cudaDataType;
+#endif
 
 // cuBLAS compute type
 typedef enum {
@@ -194,6 +240,8 @@ cublasStatus_t cublasGemmEx_v2(cublasHandle_t handle, cublasOperation_t transa, 
 cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void *alpha, const void *A, int Atype, int lda, long long int strideA, const void *B, int Btype, int ldb, long long int strideB, const void *beta, void *C, int Ctype, int ldc, long long int strideC, int batchCount, int computeType, cublasGemmAlgo_t algo);
 
 cublasStatus_t cublasGemmBatchedEx(cublasHandle_t handle, cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, const void *alpha, const void *const Aarray[], int Atype, int lda, const void *const Barray[], int Btype, int ldb, const void *beta, void *const Carray[], int Ctype, int ldc, int batchCount, int computeType, cublasGemmAlgo_t algo);
+
+cublasStatus_t cublasGemmGroupedBatchedEx(cublasHandle_t handle, const cublasOperation_t transa_array[], const cublasOperation_t transb_array[], const int m_array[], const int n_array[], const int k_array[], const void *alpha_array, const void *const Aarray[], int Atype, const int lda_array[], const void *const Barray[], int Btype, const int ldb_array[], const void *beta_array, void *const Carray[], int Ctype, const int ldc_array[], int group_count, const int group_size[], int computeType);
 
 // TRSM (Triangular solve)
 cublasStatus_t cublasStrsm_v2(cublasHandle_t handle, cublasSideMode_t side, cublasFillMode_t uplo, cublasOperation_t trans, cublasDiagType_t diag, int m, int n, const float *alpha, const float *A, int lda, float *B, int ldb);

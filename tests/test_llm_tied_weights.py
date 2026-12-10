@@ -62,7 +62,7 @@ def test_tied_embedding_runtime_storage_preserves_checkpoint_payload(
 def test_default_checkpoint_ignores_other_weight_families(tmp_path):
     from fakegpu.phase_memory_runner import _model_inputs
 
-    root = model(tmp_path)
+    root = model(tmp_path, overrides={"torch_dtype": None})
     _write_safetensors(root, filename="model.fp16.safetensors", header={
         "model.embed_tokens.weight": {"dtype": "F16", "shape": [32, 8]},
         "lm_head.weight": {"dtype": "F16", "shape": [32, 8]},
@@ -71,6 +71,7 @@ def test_default_checkpoint_ignores_other_weight_families(tmp_path):
         "weight_map": {"lm_head.weight": "model.fp16.safetensors"},
     }))
     report = estimate_decoder_inference(root, prompt_tokens=8)
+    assert report["inputs"]["dtype"] == "bfloat16"
     assert report["checkpoint"]["parameter_count"] == 576
     assert report["memory"]["parameter_bytes"] == 640
     serving = estimate_serving_plan(

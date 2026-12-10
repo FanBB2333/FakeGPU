@@ -175,7 +175,9 @@ def _patch_upstream_all_gather_object(upstream: Any, torch_mod: Any) -> None:
             return upstream._ORIG_DIST["all_gather_object"](
                 object_list, obj, group=group, **upstream._weights_only(weights_only)
             )
-        for index in range(len(object_list)):
+        if upstream._not_in_group(group, "all_gather_object"):
+            return None
+        for index in range(upstream._dist_get_world_size(group)):
             object_list[index] = _clone_gathered_object_for_rank(obj, index)
         return None
 

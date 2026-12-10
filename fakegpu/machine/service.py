@@ -18,7 +18,8 @@ Methods:
     Machine devices (layout plus any device a process brought), live and
     recently ended processes, telemetry, short history and a summary.
 ``events`` ``{"after": seq, "limit": n}``
-    Events with ``seq > after``, oldest first.
+    The next events after the sequence number, or the most recent events when
+    no cursor is supplied. Both are returned oldest first.
 ``config.get`` / ``config.update`` ``{"changes": {...}}``
     Read or change the machine layout and settings. New processes pick up a
     new layout; running processes keep the devices they started with.
@@ -182,9 +183,14 @@ class MachineService:
             self.poll()
         return self._status
 
-    def events(self, after: int = 0, limit: int = 200) -> list[dict[str, Any]]:
-        selected = [event for event in self._events if event["seq"] > int(after)]
-        return selected[-max(1, min(int(limit), EVENT_BUFFER)):]
+    def events(self, after: int | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        limit = min(int(limit), EVENT_BUFFER)
+        if limit <= 0:
+            return []
+        if after is None:
+            return list(self._events)[-limit:]
+        cursor = int(after)
+        return [event for event in self._events if event["seq"] > cursor][:limit]
 
     def get_config(self) -> dict[str, Any]:
         return self.config.to_dict()

@@ -1086,25 +1086,16 @@ def _real_launch(world_size: Any, rank: Any, init_method: Any, store: Any) -> tu
 
 def _dist_destroy_process_group(group: Any = None) -> None:
     global _DIST_INITIALIZED, _DIST_WORLD_SIZE, _DIST_RANK, _DIST_REAL
-    if group is None:
-        _GROUP_BACKENDS.clear()
-    else:
-        _GROUP_BACKENDS.pop(group, None)
-    if _DIST_REAL:
+    world = torch.distributed.GroupMember.WORLD
+    # Without torch's optional fake backend, a simulated job has no underlying group.
+    if world is not None or not _DIST_INITIALIZED:
         _ORIG_DIST_DESTROY(group)
-        if group is None:
-            _DIST_INITIALIZED = _DIST_REAL = False
-            _DIST_WORLD_SIZE, _DIST_RANK = 1, 0
-        return None
-    if _ORIG_DIST_DESTROY is not None:
-        try:
-            _ORIG_DIST_DESTROY(group)
-        except Exception:
-            pass
-    _DIST_INITIALIZED = False
-    _DIST_WORLD_SIZE = 1
-    _DIST_RANK = 0
-    return None
+    if group is not None and group is not world:
+        _GROUP_BACKENDS.pop(group, None)
+        return
+    _GROUP_BACKENDS.clear()
+    _DIST_INITIALIZED = _DIST_REAL = False
+    _DIST_WORLD_SIZE, _DIST_RANK = 1, 0
 
 
 def _dist_get_backend(group: Any = None) -> str | None:
@@ -1532,7 +1523,9 @@ def _weights_only(weights_only: bool) -> dict[str, bool]:
 def _dist_all_gather_object(object_list: list[Any], obj: Any, group: Any = None, weights_only: bool = False) -> None:
     if _DIST_REAL:
         return _ORIG_DIST["all_gather_object"](object_list, obj, group=group, **_weights_only(weights_only))
-    for index in range(len(object_list)):
+    if _not_in_group(group, "all_gather_object"):
+        return None
+    for index in range(_dist_get_world_size(group)):
         object_list[index] = obj
     return None
 

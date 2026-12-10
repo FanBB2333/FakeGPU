@@ -99,6 +99,21 @@ _PIPELINE_DEFAULTS = {
         # transformer config has no sample_size.
         "default_sample_size": 128,
     },
+    "WanPipeline": {
+        "steps": 50,
+        "guidance_scale": 5.0,
+        "text_tokens": 512,
+    },
+    "CogVideoXPipeline": {
+        "steps": 50,
+        "guidance_scale": 6.0,
+        "text_tokens": 226,
+    },
+    "HunyuanVideoPipeline": {
+        "steps": 50,
+        "guidance_scale": 6.0,
+        "text_tokens": 256,
+    },
 }
 
 
@@ -530,11 +545,24 @@ def _local_transformer_profile(
         config,
         ("num_single_layers",),
     ) or 0
-    patch_size = _first_positive_config(
-        config,
-        ("patch_size",),
-        "transformer patch size",
-    )
+    raw_patch_size = config.get("patch_size")
+    temporal_patch_size = _optional_positive_config(config, ("patch_size_t", "temporal_patch_size"))
+    if (
+        isinstance(raw_patch_size, list)
+        and len(raw_patch_size) == 3
+        and all(
+            isinstance(item, int) and not isinstance(item, bool) and item > 0
+            for item in raw_patch_size
+        )
+    ):
+        temporal_patch_size = int(raw_patch_size[0])
+        patch_size = max(int(raw_patch_size[1]), int(raw_patch_size[2]))
+    else:
+        patch_size = _first_positive_config(
+            config,
+            ("patch_size",),
+            "transformer patch size",
+        )
     in_channels = _first_positive_config(
         config,
         ("in_channels",),
@@ -567,7 +595,7 @@ def _local_transformer_profile(
         else "none"
     )
     mlp_ratio = config.get("mlp_ratio")
-    return {
+    profile = {
         "architecture": "transformer",
         "model_class": model_class,
         "attention_pattern": attention_pattern,
@@ -592,6 +620,9 @@ def _local_transformer_profile(
         )
         or heads * head_dim,
     }
+    if temporal_patch_size is not None:
+        profile["temporal_patch_size"] = temporal_patch_size
+    return profile
 
 
 def _local_profile(
@@ -1239,4 +1270,109 @@ def inspect_diffusion_pipeline(
             "weights": "selected safetensors headers",
             "tensor_payloads_loaded": False,
         },
+    }
+
+
+def _inspect_aux_safetensors(
+    target: str | Path,
+    *,
+    kind: str,
+    runtime_float_bytes: int,
+) -> tuple[Path, dict[str, Any], int]:
+    """Inspect a LoRA or ControlNet directory/file via safetensors headers only."""
+
+    path = Path(target).expanduser().resolve()
+    if path.is_file():
+        if path.suffix != ".safetensors":
+            raise DiffusionEstimateError(
+                f"{kind} file must be a .safetensors checkpoint: {path}"
+            )
+        try:
+            checkpoint = inspect_safetensors_checkpoint(
+                path.parent,
+                files=[path.name],
+            )
+        except (OSError, ValueError) as exc:
+            raise DiffusionEstimateError(
+                f"cannot inspect {kind} checkpoint {path}: {exc}"
+            ) from exc
+        config_dir = path.parent
+    elif path.is_dir():
+        try:
+            checkpoint = inspect_safetensors_checkpoint(path)
+        except (OSError, ValueError) as exc:
+            raise DiffusionEstimateError(
+                f"cannot inspect {kind} directory {path}: {exc}"
+            ) from exc
+        config_dir = path
+    else:
+        raise DiffusionEstimateError(f"{kind} path does not exist: {path}")
+
+    runtime_bytes = _runtime_checkpoint_bytes(
+        parameter_count=int(checkpoint["parameter_count"]),
+        dtype_bytes=checkpoint["dtype_bytes"],
+        runtime_float_bytes=runtime_float_bytes,
+    )
+    return config_dir, checkpoint, runtime_bytes
+
+
+def inspect_diffusion_lora(
+    lora_dir: str | Path,
+    *,
+    runtime_float_bytes: int = 2,
+) -> dict[str, Any]:
+    """Inspect a diffusion LoRA adapter via safetensors headers without loading payloads."""
+
+    config_dir, checkpoint, runtime_bytes = _inspect_aux_safetensors(
+        lora_dir,
+        kind="LoRA",
+        runtime_float_bytes=runtime_float_bytes,
+    )
+    rank: int | None = None
+    for config_name in ("adapter_config.json", "config.json"):
+        cfg_path = config_dir / config_name
+        if cfg_path.is_file():
+            cfg = _read_json_object(cfg_path)
+            raw_rank = cfg.get("r", cfg.get("lora_rank"))
+            if isinstance(raw_rank, int) and not isinstance(raw_rank, bool) and raw_rank > 0:
+                rank = raw_rank
+            break
+    return {
+        "path": str(Path(lora_dir).expanduser().resolve()),
+        "rank": rank,
+        "parameter_count": int(checkpoint["parameter_count"]),
+        "checkpoint_bytes": int(checkpoint["checkpoint_bytes"]),
+        "runtime_bytes": int(runtime_bytes),
+        "dtype_bytes": dict(checkpoint["dtype_bytes"]),
+        "source": "safetensors_headers",
+    }
+
+
+def inspect_diffusion_controlnet(
+    controlnet_dir: str | Path,
+    *,
+    runtime_float_bytes: int = 2,
+) -> dict[str, Any]:
+    """Inspect a ControlNet module via safetensors headers without loading payloads."""
+
+    config_dir, checkpoint, runtime_bytes = _inspect_aux_safetensors(
+        controlnet_dir,
+        kind="ControlNet",
+        runtime_float_bytes=runtime_float_bytes,
+    )
+    model_class: str | None = None
+    cfg_path = config_dir / "config.json"
+    if cfg_path.is_file():
+        cfg = _read_json_object(cfg_path)
+        raw_class = cfg.get("_class_name")
+        if isinstance(raw_class, str) and raw_class:
+            model_class = raw_class
+    return {
+        "path": str(Path(controlnet_dir).expanduser().resolve()),
+        "model_class": model_class,
+        "parameter_count": int(checkpoint["parameter_count"]),
+        "checkpoint_bytes": int(checkpoint["checkpoint_bytes"]),
+        "runtime_bytes": int(runtime_bytes),
+        "dtype_bytes": dict(checkpoint["dtype_bytes"]),
+        "source": "safetensors_headers",
     }

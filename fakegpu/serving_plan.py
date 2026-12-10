@@ -116,6 +116,8 @@ def estimate_serving_plan(
     vllm_max_num_batched_tokens: int | None = None,
     vllm_kv_cache_dtype: str | None = None,
     vllm_usage_context: str | None = None,
+    simulate_allocator: bool = False,
+    alloc_conf: str | None = None,
 ) -> dict[str, Any]:
     """Plan memory admission for a homogeneous continuous-batching pool.
 
@@ -382,6 +384,8 @@ def estimate_serving_plan(
             "caches resident; a supplied acceptance assumption affects "
             "expected target calls but not the conservative memory peak."
         ),
+        simulate_allocator=simulate_allocator,
+        alloc_conf=alloc_conf,
     )
 
 
@@ -427,6 +431,8 @@ def estimate_serving_request_set(
     vllm_max_num_batched_tokens: int | None = None,
     vllm_kv_cache_dtype: str | None = None,
     vllm_usage_context: str | None = None,
+    simulate_allocator: bool = False,
+    alloc_conf: str | None = None,
 ) -> dict[str, Any]:
     """Plan ordered admission for a heterogeneous serving request set."""
 
@@ -734,6 +740,8 @@ def estimate_serving_request_set(
             "request while retaining each request's effective "
             "generation-length bound."
         ),
+        simulate_allocator=simulate_allocator,
+        alloc_conf=alloc_conf,
     )
 
 
@@ -762,8 +770,14 @@ def _build_serving_report(
     notes: Sequence[str],
     vllm_note: str,
     speculative_note: str,
+    simulate_allocator: bool = False,
+    alloc_conf: str | None = None,
 ) -> dict[str, Any]:
     """Build the shared report envelope for both serving-plan modes."""
+    if not isinstance(simulate_allocator, bool):
+        raise ServingPlanError("simulate_allocator must be a boolean")
+    if alloc_conf is not None and not isinstance(alloc_conf, str):
+        raise ServingPlanError("alloc_conf must be a string")
     workload_signature = _serving_workload_signature(
         report_schema_version=schema_version,
         model=model,
@@ -834,7 +848,7 @@ def _build_serving_report(
     if speculative is not None:
         report_notes.append(speculative_note)
 
-    return {
+    report = {
         "schema_version": schema_version,
         "workload_signature": workload_signature,
         "method": method_base + speculative_suffix + runtime_suffix,
@@ -878,6 +892,29 @@ def _build_serving_report(
         "unmodeled_components": unmodeled_components,
         "notes": report_notes,
     }
+    if simulate_allocator:
+        from ._allocator_replay import (
+            build_serving_lifecycle_events,
+            replay_allocator_events,
+            resolve_replay_capacity_bytes,
+        )
+
+        replay_capacity, replay_capacity_source = resolve_replay_capacity_bytes(
+            int(requested_for_report["peak_bytes"]),
+            explicit_capacity_bytes=selected_capacity_bytes,
+        )
+        replay_result = replay_allocator_events(
+            build_serving_lifecycle_events(report),
+            device_memory_bytes=replay_capacity,
+            alloc_conf=alloc_conf,
+        )
+        replay_result["capacity_source"] = (
+            capacity_source
+            if selected_capacity_bytes is not None
+            else replay_capacity_source
+        )
+        report["allocator_simulation"] = replay_result
+    return report
 
 
 def _estimate_serving_decoder(
@@ -1763,6 +1800,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             "vllm)."
         ),
     )
+    parser.add_argument(
+        "--simulate-allocator",
+        action="store_true",
+        help=(
+            "Replay lifecycle events through the modeled CUDACachingAllocator "
+            "to estimate reserved memory and fragmentation."
+        ),
+    )
+    parser.add_argument(
+        "--alloc-conf",
+        help=(
+            "PYTORCH_CUDA_ALLOC_CONF settings for allocator replay "
+            "(e.g. expandable_segments:True)."
+        ),
+    )
     add_json_path_argument(parser)
     args = parser.parse_args(argv)
 
@@ -1866,6 +1918,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         vllm_max_num_batched_tokens=args.vllm_max_num_batched_tokens,
         vllm_kv_cache_dtype=args.vllm_kv_cache_dtype,
         vllm_usage_context=args.vllm_usage_context,
+        simulate_allocator=args.simulate_allocator,
+        alloc_conf=args.alloc_conf,
     )
 
     try:
@@ -1897,7 +1951,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 **common,
             )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         usage_error(parser, exc)
 
     if args.json_path:
@@ -1962,6 +2016,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             "  requested fit: "
             f"{'yes' if scheduler['requested_fits'] else 'no'}"
+        )
+    if report.get("allocator_simulation") is not None:
+        sim = report["allocator_simulation"]
+        print(
+            "  allocator replay: "
+            f"allocated {_format_bytes(sim['allocated_peak_bytes'])}, "
+            f"simulated reserved {_format_bytes(sim['simulated_reserved_peak_bytes'])} "
+            f"(+{_format_bytes(sim['fragmentation_overhead_bytes'])}, "
+            f"{sim['reliability']})"
         )
     print("  accuracy: uncalibrated")
     return 0

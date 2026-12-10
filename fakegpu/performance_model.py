@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from ._cli import (
@@ -12,6 +14,7 @@ from ._cli import (
     usage_error,
 )
 from .profile_catalog import THROUGHPUT_FIELDS, get_profile
+from .structured_io import load_mapping
 
 
 SCHEMA_VERSION = "fakegpu.roofline_estimate.v1"
@@ -127,12 +130,15 @@ def estimate_roofline(
     launch_count: int = 1,
     compute_acceleration_factor: float = 1.0,
     compute_precision: str = "fp32",
+    microbench: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Estimate an analytical latency interval from a GPU profile.
 
     ``compute_precision`` selects the profile's dense peak for that path, for
     example ``tensor_bf16``; the default is the scalar FP32 FMA ceiling.
     ``compute_acceleration_factor`` further scales the selected peak.
+    When ``microbench`` is provided, calibrated HBM bandwidth and launch
+    overhead from the microbench profile are used.
     """
 
     if not isinstance(flops, int) or isinstance(flops, bool) or flops < 0:
@@ -181,6 +187,72 @@ def estimate_roofline(
     bandwidth_ceiling = hardware[
         "profile_memory_bandwidth_bytes_per_second"
     ]
+
+    microbench_meta: dict[str, Any] | None = None
+    if microbench is not None:
+        from .microbench import validate_microbench_profile
+        from .op_perf_model import _effective_hbm_bandwidth_bps
+
+        mb = validate_microbench_profile(microbench)
+        mb_warnings: list[str] = []
+        profile_mismatch = mb["hardware_identity"]["target_profile"] != hardware["profile_id"]
+        if profile_mismatch:
+            mb_warnings.append(
+                f"Microbench target_profile ({mb['hardware_identity']['target_profile']!r}) "
+                f"differs from requested profile ({hardware['profile_id']!r})."
+            )
+        if memory_bytes > 0:
+            eff_hbm_bps, hbm_in_hull, hbm_extrap, hbm_warnings = _effective_hbm_bandwidth_bps(
+                hardware,
+                memory_bytes,
+                microbench=mb,
+            )
+            mb_warnings.extend(hbm_warnings)
+        else:
+            eff_hbm_bps = float(bandwidth_ceiling)
+            hbm_in_hull = True
+            hbm_extrap = False
+        eager_launch_us = float(mb["kernel_launch_overhead_us"]["eager_median"])
+        cudagraph_launch_us = float(mb["kernel_launch_overhead_us"]["cudagraph_median"])
+        extrapolated = profile_mismatch or hbm_extrap
+        in_hull = bool(hbm_in_hull) and not profile_mismatch
+        cal_mode = mb["provenance"]["calibration_mode"]
+        if extrapolated:
+            reliability_label = "Modeled (extrapolated)"
+        elif cal_mode == "measured_cuda":
+            reliability_label = "Calibrated (microbench)"
+        else:
+            reliability_label = "Modeled (synthetic_profile_baseline)"
+
+        calibrated_mem_eff = min(1.0, max(0.05, eff_hbm_bps / float(bandwidth_ceiling)))
+        calibrated_assumptions = {
+            "optimistic": {
+                "compute_efficiency": assumptions["optimistic"]["compute_efficiency"],
+                "memory_efficiency": min(1.0, calibrated_mem_eff * 1.15),
+                "launch_overhead_microseconds": min(eager_launch_us * 0.85, max(cudagraph_launch_us, eager_launch_us * 0.5)),
+            },
+            "expected": {
+                "compute_efficiency": assumptions["expected"]["compute_efficiency"],
+                "memory_efficiency": calibrated_mem_eff,
+                "launch_overhead_microseconds": eager_launch_us,
+            },
+            "conservative": {
+                "compute_efficiency": assumptions["conservative"]["compute_efficiency"],
+                "memory_efficiency": max(0.05, calibrated_mem_eff * 0.75),
+                "launch_overhead_microseconds": eager_launch_us * 1.35,
+            },
+        }
+        assumptions = calibrated_assumptions
+        microbench_meta = {
+            "calibration_mode": cal_mode,
+            "reliability_label": reliability_label,
+            "in_hull": in_hull,
+            "extrapolated": extrapolated,
+            "warnings": mb_warnings,
+            "effective_hbm_bandwidth_gbps": round(eff_hbm_bps / 1e9, 4),
+            "launch_overhead_us": round(eager_launch_us, 4),
+        }
+
     intervals: dict[str, dict[str, Any]] = {}
     for name in ("optimistic", "expected", "conservative"):
         selected = assumptions[name]
@@ -218,9 +290,13 @@ def estimate_roofline(
     else:
         bottleneck = "balanced"
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "method": "profile_scalar_roofline_with_efficiency_interval",
+        "method": (
+            "profile_roofline_with_microbench_calibration"
+            if microbench_meta is not None
+            else "profile_scalar_roofline_with_efficiency_interval"
+        ),
         "profile": hardware,
         "workload": {
             "flops": flops,
@@ -244,7 +320,11 @@ def estimate_roofline(
             "upper": intervals["conservative"]["seconds"],
         },
         "scenarios": intervals,
-        "confidence": "P1_profile_analytical_range",
+        "confidence": (
+            microbench_meta["reliability_label"]
+            if microbench_meta is not None
+            else "P1_profile_analytical_range"
+        ),
         "limitations": [
             "This is a roofline interval, not a kernel benchmark or scheduler simulation.",
             "Profile clocks and memory clocks are ceilings; power, thermals, occupancy, and contention are not simulated.",
@@ -252,6 +332,32 @@ def estimate_roofline(
             "Kernel fusion changes both launch count and memory traffic and must be reflected in the workload inputs.",
         ],
     }
+    if microbench_meta is not None:
+        report["microbench_calibration"] = microbench_meta
+    return report
+
+
+def _load_op_spec_file(path: str | Path) -> tuple[list[dict[str, Any]], Mapping[str, Any] | None]:
+    resolved = Path(path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"op-spec file not found: {resolved}")
+    if resolved.suffix.lower() == ".json":
+        raw = json.loads(resolved.read_text(encoding="utf-8"))
+    else:
+        raw = load_mapping(resolved)
+    if isinstance(raw, list):
+        if not raw or not all(isinstance(item, Mapping) for item in raw):
+            raise PerformanceModelError("op-spec list must contain operator objects")
+        return [dict(item) for item in raw], None
+    if isinstance(raw, Mapping):
+        ops = raw.get("ops")
+        if not isinstance(ops, list) or not ops or not all(isinstance(item, Mapping) for item in ops):
+            raise PerformanceModelError("op-spec object requires a non-empty 'ops' list")
+        topo_raw = raw.get("topology")
+        if topo_raw is not None and not isinstance(topo_raw, Mapping):
+            raise PerformanceModelError("op-spec 'topology' must be an object when provided")
+        return [dict(item) for item in ops], topo_raw
+    raise PerformanceModelError("op-spec root must be a JSON list or object with 'ops'")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -259,12 +365,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         prog=command_prog(__name__),
         description=(
             "Estimate a profile-aware analytical latency interval from FLOPs, "
-            "memory traffic, and launch count."
+            "memory traffic, and launch count, or evaluate an operator graph "
+            "from --op-spec with optional --microbench-profile."
         ),
     )
     parser.add_argument("--profile", required=True)
-    parser.add_argument("--flops", type=int, required=True)
-    parser.add_argument("--memory-bytes", type=int, required=True)
+    parser.add_argument("--flops", type=int)
+    parser.add_argument("--memory-bytes", type=int)
     parser.add_argument("--launch-count", type=int, default=1)
     parser.add_argument(
         "--compute-acceleration-factor",
@@ -278,9 +385,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="fp32",
         help="Peak to use: fp32 (scalar FMA, default) or a tensor path such as tensor_bf16.",
     )
+    parser.add_argument(
+        "--microbench-profile",
+        metavar="PATH",
+        help="Optional path to a fakegpu.microbench_profile.v1 JSON profile.",
+    )
+    parser.add_argument(
+        "--op-spec",
+        metavar="PATH",
+        help="Optional path to a JSON/YAML/TOML operator graph specification.",
+    )
     add_json_path_argument(parser)
     args = parser.parse_args(argv)
     try:
+        microbench = None
+        if args.microbench_profile:
+            from .microbench import load_microbench_profile
+
+            microbench = load_microbench_profile(args.microbench_profile)
+
+        if args.op_spec:
+            from .op_perf_model import estimate_op_graph
+            from .topology import Topology
+
+            op_specs, topo_cfg = _load_op_spec_file(args.op_spec)
+            topology = Topology.from_mapping(topo_cfg) if topo_cfg is not None else None
+            report = estimate_op_graph(
+                args.profile,
+                op_specs,
+                topology=topology,
+                microbench=microbench,
+            )
+            if args.json_path:
+                emit_json_report(args.json_path, report, "Operator performance estimate")
+            else:
+                interval = report["time_interval_us"]
+                print("FakeGPU operator performance estimate")
+                print(f"  profile: {report['profile_id']} ({report['architecture']})")
+                print(f"  reliability: {report['reliability_label']}")
+                print(f"  dominant bottleneck: {report['dominant_bottleneck']}")
+                print(
+                    "  total latency: "
+                    f"{interval['lower'] / 1_000:.3f} / "
+                    f"{interval['expected'] / 1_000:.3f} / "
+                    f"{interval['upper'] / 1_000:.3f} ms "
+                    "(lower / expected / upper)"
+                )
+            return 0
+
+        if args.flops is None or args.memory_bytes is None:
+            raise PerformanceModelError(
+                "--flops and --memory-bytes are required unless --op-spec is provided"
+            )
         report = estimate_roofline(
             profile_id=args.profile,
             flops=args.flops,
@@ -288,6 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             launch_count=args.launch_count,
             compute_acceleration_factor=args.compute_acceleration_factor,
             compute_precision=args.compute_precision,
+            microbench=microbench,
         )
     except (OSError, ValueError) as exc:
         usage_error(parser, exc)

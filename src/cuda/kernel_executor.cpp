@@ -490,6 +490,18 @@ int fill(void* destination, unsigned value, std::size_t count, unsigned element_
     });
 }
 
+bool function_param_sizes(void* handle, std::vector<std::size_t>& sizes) {
+    std::lock_guard<std::mutex> lock(execution_mutex);
+    const auto it = functions.find(handle);
+    if (it == functions.end()) return false;
+    sizes.clear();
+    sizes.reserve(it->second.parameters.size());
+    for (const auto& param : it->second.parameters) {
+        sizes.push_back(param.size);
+    }
+    return true;
+}
+
 } // namespace fake_gpu::kernel
 
 #else
@@ -515,6 +527,7 @@ int global(void*, const char* name, void** pointer, std::size_t* bytes) {
 int unload(void*) { return 400; }
 int launch(void*, const unsigned[3], const unsigned[3], std::size_t, void**, void**) { return 400; }
 std::string function_name(void*) { return {}; }
+bool function_param_sizes(void*, std::vector<std::size_t>&) { return false; }
 int copy(void* destination, const void* source, std::size_t bytes) {
     std::memcpy(destination, source, bytes);
     return 0;

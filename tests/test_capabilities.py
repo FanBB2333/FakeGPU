@@ -20,6 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_capability_catalog_classifies_high_risk_native_apis() -> None:
     catalog = load_native_capabilities()
     entries = {item["api"]: item for item in catalog["apis"]}
+    for api in ("cudaMemcpy3D", "cudaMemcpy3DAsync"):
+        assert entries[api]["classification"] == "stateful_simulation"
+        assert entries[api]["policy_enforced"] is True
     for api in ("cudaLaunchKernel", "cudaLaunchKernelExC", "cuLaunchKernel", "cuLaunchKernelEx"):
         assert entries[api]["classification"] == "cpu_kernel_execution"
         assert entries[api]["policy_enforced"] is False
@@ -69,7 +72,7 @@ def test_native_source_stubs_and_policy_calls_are_classified() -> None:
     audit = audit_native_capability_sources(ROOT)
     assert audit["status"] == "passed", audit
     assert audit["policy_api_count"] >= 20
-    assert audit["stub_api_count"] >= 15
+    assert audit["stub_api_count"] >= 14
     assert audit["unclassified_policy_apis"] == []
     assert audit["unclassified_stub_apis"] == []
     assert audit["declared_policy_apis_not_found"] == []

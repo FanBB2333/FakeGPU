@@ -95,6 +95,27 @@ def test_validation_manifest_expands_matrix_and_checks_json(
     assert (tmp_path / "report" / "validation_report.md").is_file()
 
 
+def test_prerequisites_use_the_case_working_directory_and_environment(tmp_path: Path) -> None:
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "manifest-python").symlink_to(sys.executable)
+    (tools / "case_setting.py").write_text("VALUE = 'loaded'\n")
+    manifest = _write_manifest(tmp_path / "manifest.json", [{
+        "name": "local-tool",
+        "env": {"CASE_SETTING": "loaded"},
+        "requires": {
+            "commands": ["manifest-python", "./tools/manifest-python"],
+            "env": ["CASE_SETTING"],
+            "python_modules": ["case_setting"],
+        },
+        "command": ["manifest-python", "-c",
+                    "import case_setting, os; assert case_setting.VALUE == os.environ['CASE_SETTING']"],
+    }], defaults={"env": {"PATH": "tools", "PYTHONPATH": "tools"}})
+    code, report = run_validation_manifest(manifest, report_dir=tmp_path / "report", strict=True)
+    assert code == 0
+    assert report["executions"][0]["status"] == "passed"
+
+
 def test_validation_manifest_skip_is_optional_or_strict(tmp_path: Path) -> None:
     manifest = _write_manifest(
         tmp_path / "manifest.json",

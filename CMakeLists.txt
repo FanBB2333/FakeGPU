@@ -169,8 +169,53 @@ add_library(fake_cublas SHARED
 )
 fakegpu_link_common_system_libs(fake_cublas)
 target_include_directories(fake_cublas PRIVATE src/cublas src/core)
-target_compile_definitions(fake_cublas PRIVATE FAKEGPU_CPU_SIMULATION=$<BOOL:${ENABLE_FAKEGPU_CPU_SIMULATION}>)
+target_compile_definitions(fake_cublas PRIVATE
+    FAKEGPU_CPU_SIMULATION=$<BOOL:${ENABLE_FAKEGPU_CPU_SIMULATION}>
+    FAKEGPU_CUDA_ABI_VERSION=12
+)
 target_link_libraries(fake_cublas PRIVATE m)
+
+if(UNIX AND NOT APPLE)
+    # CUDA 13 Runtime Library (libcudart.so.13)
+    add_library(fake_cudart13 SHARED
+        $<TARGET_OBJECTS:fake_gpu_cudart13>
+        $<TARGET_OBJECTS:fake_gpu_cuda_driver>
+        $<TARGET_OBJECTS:fake_gpu_core>
+        $<TARGET_OBJECTS:fake_gpu_monitor>
+        $<TARGET_OBJECTS:fake_gpu_distributed>
+    )
+    fakegpu_link_common_system_libs(fake_cudart13)
+    target_link_libraries(fake_cudart13 PRIVATE fake_gpu_kernel)
+    set_target_properties(fake_cudart13 PROPERTIES
+        PREFIX "lib"
+        OUTPUT_NAME "cudart"
+        SUFFIX ".so.13"
+        NO_SONAME ON
+    )
+    target_link_options(fake_cudart13 PRIVATE "-Wl,-soname,libcudart.so.13")
+
+    # CUDA 13 cuBLAS Library (libcublas.so.13)
+    add_library(fake_cublas13 SHARED
+        src/cublas/cublas_stubs.cpp
+        $<TARGET_OBJECTS:fake_gpu_core>
+        $<TARGET_OBJECTS:fake_gpu_monitor>
+        $<TARGET_OBJECTS:fake_gpu_distributed>
+    )
+    fakegpu_link_common_system_libs(fake_cublas13)
+    target_include_directories(fake_cublas13 PRIVATE src/cublas src/core)
+    target_compile_definitions(fake_cublas13 PRIVATE
+        FAKEGPU_CPU_SIMULATION=$<BOOL:${ENABLE_FAKEGPU_CPU_SIMULATION}>
+        FAKEGPU_CUDA_ABI_VERSION=13
+    )
+    target_link_libraries(fake_cublas13 PRIVATE m)
+    set_target_properties(fake_cublas13 PROPERTIES
+        PREFIX "lib"
+        OUTPUT_NAME "cublas"
+        SUFFIX ".so.13"
+        NO_SONAME ON
+    )
+    target_link_options(fake_cublas13 PRIVATE "-Wl,-soname,libcublas.so.13")
+endif()
 
 add_library(fake_nccl SHARED
     $<TARGET_OBJECTS:fake_gpu_nccl>

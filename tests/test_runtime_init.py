@@ -254,6 +254,10 @@ raises(
     lambda: torch.matmul(torch.ones(2, 2, device="cuda:0"), torch.ones(2, 2, device="cuda:1")),
     "Expected all tensors to be on the same device",
 )
+raises(
+    lambda: torch.cat(tensors=[torch.ones(2, device="cuda:0"), torch.ones(2, device="cuda:1")]),
+    "Expected all tensors to be on the same device",
+)
 ordinal = "CUDA error: invalid device ordinal (requested cuda:99, available: 2)"
 raises(lambda: torch.randn(2, device="cuda:99"), ordinal)
 raises(lambda: torch.cuda.set_device(99), ordinal)

@@ -1179,6 +1179,544 @@ int main() {
         std::printf("Test11 OK: batched GEMM argument checks\n");
     }
 
+    // -------------------------
+    // Test 12: cublasLtMatmul INT8 (CUDA_R_8I -> CUDA_R_32I / CUDA_R_32F / CUDA_R_8I)
+    // -------------------------
+    {
+        static_assert(CUDA_R_8I == 3, "CUDA_R_8I ABI");
+        static_assert(CUDA_R_32I == 10, "CUDA_R_32I ABI");
+        static_assert(CUDA_R_8F_E4M3 == 28, "CUDA_R_8F_E4M3 ABI");
+        static_assert(CUDA_R_8F_E5M2 == 29, "CUDA_R_8F_E5M2 ABI");
+
+        const int m = 3;
+        const int n = 2;
+        const int k = 4;
+        // Column-major A (3x4) and B (4x2)
+        const std::vector<int8_t> hA = {
+            1, -2, 3,
+            4, 5, -6,
+            -1, 2, 0,
+            7, -3, 2
+        };
+        const std::vector<int8_t> hB = {
+            2, -1, 3, 4,
+            -5, 6, 1, -2
+        };
+        std::vector<int32_t> expected_i32(static_cast<size_t>(m) * n, 0);
+        for (int col = 0; col < n; ++col) {
+            for (int row = 0; row < m; ++row) {
+                int32_t acc = 0;
+                for (int p = 0; p < k; ++p) {
+                    acc += static_cast<int32_t>(hA[idx_col_major(row, p, m)]) *
+                           static_cast<int32_t>(hB[idx_col_major(p, col, k)]);
+                }
+                expected_i32[idx_col_major(row, col, m)] = acc;
+            }
+        }
+
+        int8_t *dA = nullptr, *dB = nullptr, *dD8 = nullptr;
+        int32_t *dD32 = nullptr;
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dA), hA.size()), "cudaMalloc int8 A");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dB), hB.size()), "cudaMalloc int8 B");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dD32), expected_i32.size() * sizeof(int32_t)), "cudaMalloc int32 D");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dD8), expected_i32.size()), "cudaMalloc int8 D");
+        check_cuda(cudaMemcpy(dA, hA.data(), hA.size(), cudaMemcpyHostToDevice), "H2D int8 A");
+        check_cuda(cudaMemcpy(dB, hB.data(), hB.size(), cudaMemcpyHostToDevice), "H2D int8 B");
+
+        cublasLtHandle_t lt = nullptr;
+        check_cublas(cublasLtCreate(&lt), "cublasLtCreate");
+        cublasLtMatmulDesc_t op_i32 = nullptr;
+        check_cublas(cublasLtMatmulDescCreate(&op_i32, CUBLAS_COMPUTE_32I, CUDA_R_32I), "cublasLtMatmulDescCreate INT8->INT32");
+
+        cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, d32_desc = nullptr, d8_desc = nullptr;
+        check_cublas(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_8I, m, k, m), "layout int8 A");
+        check_cublas(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_8I, k, n, k), "layout int8 B");
+        check_cublas(cublasLtMatrixLayoutCreate(&d32_desc, CUDA_R_32I, m, n, m), "layout int32 D");
+        check_cublas(cublasLtMatrixLayoutCreate(&d8_desc, CUDA_R_8I, m, n, m), "layout int8 D");
+
+        const int32_t alpha_i32 = 1;
+        const int32_t beta_i32 = 0;
+        check_cublas(
+            cublasLtMatmul(lt, op_i32, &alpha_i32, dA, a_desc, dB, b_desc, &beta_i32, nullptr, nullptr, dD32, d32_desc, nullptr, nullptr, 0, nullptr),
+            "cublasLtMatmul INT8->INT32"
+        );
+        std::vector<int32_t> got_i32(expected_i32.size(), 0);
+        check_cuda(cudaMemcpy(got_i32.data(), dD32, got_i32.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "D2H int32 D");
+        for (size_t i = 0; i < got_i32.size(); ++i) {
+            if (got_i32[i] != expected_i32[i]) {
+                std::fprintf(stderr, "Test12 failed: INT8->INT32 mismatch at %zu: got=%d expected=%d\n",
+                             i, got_i32[i], expected_i32[i]);
+                return 1;
+            }
+        }
+
+        // INT8 -> INT8 with float scaling & saturation clamp [-128, 127]
+        cublasLtMatmulDesc_t op_f32 = nullptr;
+        check_cublas(cublasLtMatmulDescCreate(&op_f32, CUBLAS_COMPUTE_32F, CUDA_R_32F), "cublasLtMatmulDescCreate INT8->INT8");
+        const float alpha_f = 5.0f;
+        const float beta_f = 0.0f;
+        check_cublas(
+            cublasLtMatmul(lt, op_f32, &alpha_f, dA, a_desc, dB, b_desc, &beta_f, nullptr, nullptr, dD8, d8_desc, nullptr, nullptr, 0, nullptr),
+            "cublasLtMatmul INT8->INT8"
+        );
+        std::vector<int8_t> got_i8(expected_i32.size(), 0);
+        check_cuda(cudaMemcpy(got_i8.data(), dD8, got_i8.size(), cudaMemcpyDeviceToHost), "D2H int8 D");
+        for (size_t i = 0; i < got_i8.size(); ++i) {
+            int32_t scaled = expected_i32[i] * 5;
+            if (scaled > 127) scaled = 127;
+            if (scaled < -128) scaled = -128;
+            if (got_i8[i] != static_cast<int8_t>(scaled)) {
+                std::fprintf(stderr, "Test12 failed: INT8->INT8 clamp mismatch at %zu: got=%d expected=%d\n",
+                             i, static_cast<int>(got_i8[i]), scaled);
+                return 1;
+            }
+        }
+
+        check_cublas(cublasLtMatrixLayoutDestroy(a_desc), "destroy int8 A");
+        check_cublas(cublasLtMatrixLayoutDestroy(b_desc), "destroy int8 B");
+        check_cublas(cublasLtMatrixLayoutDestroy(d32_desc), "destroy int32 D");
+        check_cublas(cublasLtMatrixLayoutDestroy(d8_desc), "destroy int8 D");
+        check_cublas(cublasLtMatmulDescDestroy(op_i32), "destroy op_i32");
+        check_cublas(cublasLtMatmulDescDestroy(op_f32), "destroy op_f32");
+        check_cublas(cublasLtDestroy(lt), "cublasLtDestroy");
+        check_cuda(cudaFree(dA), "cudaFree int8 A");
+        check_cuda(cudaFree(dB), "cudaFree int8 B");
+        check_cuda(cudaFree(dD32), "cudaFree int32 D");
+        check_cuda(cudaFree(dD8), "cudaFree int8 D");
+        std::printf("Test12 OK: cublasLtMatmul INT8\n");
+    }
+
+    // -------------------------
+    // Test 13: cublasLtMatmul FP8 E4M3 / E5M2 with scale pointers & profile compat check
+    // -------------------------
+    {
+        constexpr int32_t CUBLASLT_MATMUL_DESC_A_SCALE_POINTER = 17;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_B_SCALE_POINTER = 18;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_D_SCALE_POINTER = 20;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_AMAX_D_POINTER = 21;
+
+        cudaDeviceProp prop{};
+        check_cuda(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+        const char* strict_env = std::getenv("FAKEGPU_STRICT_COMPAT");
+        const bool strict_compat = !(strict_env && std::strcmp(strict_env, "0") == 0);
+        const bool device_supports_fp8 = (prop.major >= 9) || (prop.major == 8 && prop.minor >= 9);
+
+        // Exact FP8 E4M3FN encodings:
+        // 1.0 = (exp=7, mant=0) = 0x38; 1.5 = (exp=7, mant=4) = 0x3C;
+        // 2.0 = (exp=8, mant=0) = 0x40; -0.5 = (sign=1, exp=6, mant=0) = 0xB0.
+        // Exact FP8 E5M2 encodings:
+        // 1.0 = (exp=15, mant=0) = 0x3C; 2.0 = (exp=16, mant=0) = 0x40;
+        // -1.5 = (sign=1, exp=15, mant=2) = 0xBE; 0.5 = (exp=14, mant=0) = 0x38.
+        const int m = 2;
+        const int n = 2;
+        const int k = 2;
+        const std::vector<uint8_t> hA_e4m3 = {0x38, 0x3C, 0x40, 0xB0}; // col0=[1.0, 1.5], col1=[2.0, -0.5]
+        const std::vector<uint8_t> hB_e4m3 = {0x40, 0x38, 0xB0, 0x3C}; // col0=[2.0, 1.0], col1=[-0.5, 1.5]
+        const std::vector<uint8_t> hA_e5m2 = {0x3C, 0x40, 0xBE, 0x38}; // col0=[1.0, 2.0], col1=[-1.5, 0.5]
+
+        const float a_scale = 2.0f;
+        const float b_scale = 0.5f;
+        const float d_scale = 0.25f;
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+
+        uint8_t *dA_e4 = nullptr, *dB_e4 = nullptr, *dA_e5 = nullptr, *dD_e4 = nullptr;
+        float *dD_f32 = nullptr, *dAScale = nullptr, *dBScale = nullptr, *dDScale = nullptr, *dAmaxD = nullptr;
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dA_e4), hA_e4m3.size()), "cudaMalloc fp8 A_e4");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dB_e4), hB_e4m3.size()), "cudaMalloc fp8 B_e4");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dA_e5), hA_e5m2.size()), "cudaMalloc fp8 A_e5");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dD_e4), 4), "cudaMalloc fp8 D_e4");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dD_f32), 4 * sizeof(float)), "cudaMalloc fp8 D_f32");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dAScale), sizeof(float)), "cudaMalloc a_scale");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dBScale), sizeof(float)), "cudaMalloc b_scale");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dDScale), sizeof(float)), "cudaMalloc d_scale");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dAmaxD), sizeof(float)), "cudaMalloc amax_d");
+
+        check_cuda(cudaMemcpy(dA_e4, hA_e4m3.data(), hA_e4m3.size(), cudaMemcpyHostToDevice), "H2D A_e4");
+        check_cuda(cudaMemcpy(dB_e4, hB_e4m3.data(), hB_e4m3.size(), cudaMemcpyHostToDevice), "H2D B_e4");
+        check_cuda(cudaMemcpy(dA_e5, hA_e5m2.data(), hA_e5m2.size(), cudaMemcpyHostToDevice), "H2D A_e5");
+        check_cuda(cudaMemcpy(dAScale, &a_scale, sizeof(float), cudaMemcpyHostToDevice), "H2D a_scale");
+        check_cuda(cudaMemcpy(dBScale, &b_scale, sizeof(float), cudaMemcpyHostToDevice), "H2D b_scale");
+        check_cuda(cudaMemcpy(dDScale, &d_scale, sizeof(float), cudaMemcpyHostToDevice), "H2D d_scale");
+
+        cublasLtHandle_t lt = nullptr;
+        check_cublas(cublasLtCreate(&lt), "cublasLtCreate");
+        cublasLtMatmulDesc_t op = nullptr;
+        check_cublas(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "cublasLtMatmulDescCreate FP8");
+
+        const void* p_a_scale = dAScale;
+        const void* p_b_scale = dBScale;
+        const void* p_d_scale = dDScale;
+        void* p_amax_d = dAmaxD;
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &p_a_scale, sizeof(p_a_scale)), "set A_SCALE");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &p_b_scale, sizeof(p_b_scale)), "set B_SCALE");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &p_d_scale, sizeof(p_d_scale)), "set D_SCALE");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &p_amax_d, sizeof(p_amax_d)), "set AMAX_D");
+
+        // Verify GetAttribute round-trip for scale pointers.
+        const void* got_ptr = nullptr;
+        size_t written = 0;
+        check_cublas(cublasLtMatmulDescGetAttribute(op, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &got_ptr, sizeof(got_ptr), &written), "get A_SCALE");
+        if (written != sizeof(got_ptr) || got_ptr != p_a_scale) {
+            std::fprintf(stderr, "Test13 failed: A_SCALE_POINTER GetAttribute mismatch\n");
+            return 1;
+        }
+
+        cublasLtMatrixLayout_t a_e4_desc = nullptr, b_e4_desc = nullptr, a_e5_desc = nullptr, d_e4_desc = nullptr, d_f32_desc = nullptr;
+        check_cublas(cublasLtMatrixLayoutCreate(&a_e4_desc, CUDA_R_8F_E4M3, m, k, m), "layout A_e4");
+        check_cublas(cublasLtMatrixLayoutCreate(&b_e4_desc, CUDA_R_8F_E4M3, k, n, k), "layout B_e4");
+        check_cublas(cublasLtMatrixLayoutCreate(&a_e5_desc, CUDA_R_8F_E5M2, m, k, m), "layout A_e5");
+        check_cublas(cublasLtMatrixLayoutCreate(&d_e4_desc, CUDA_R_8F_E4M3, m, n, m), "layout D_e4");
+        check_cublas(cublasLtMatrixLayoutCreate(&d_f32_desc, CUDA_R_32F, m, n, m), "layout D_f32");
+
+        const cublasStatus_t fp8_st = cublasLtMatmul(
+            lt, op, &alpha, dA_e4, a_e4_desc, dB_e4, b_e4_desc, &beta, nullptr, nullptr, dD_e4, d_e4_desc, nullptr, nullptr, 0, nullptr);
+
+        if (!device_supports_fp8 && strict_compat) {
+            if (fp8_st != CUBLAS_STATUS_NOT_SUPPORTED) {
+                std::fprintf(stderr, "Test13 failed: expected NOT_SUPPORTED for FP8 on sm_%d%d with strict_compat, got %d\n",
+                             prop.major, prop.minor, static_cast<int>(fp8_st));
+                return 1;
+            }
+            std::printf("Test13 OK: cublasLtMatmul FP8 profile compat check (sm_%d%d rejected FP8)\n", prop.major, prop.minor);
+        } else {
+            check_cublas(fp8_st, "cublasLtMatmul FP8 E4M3");
+            // A_e4 = [[1, 2], [1.5, -0.5]], B_e4 = [[2, -0.5], [1, 1.5]]
+            // A_e4 * B_e4 = [[4.0, 2.5], [2.5, -1.5]]
+            // a_scale * b_scale = 2.0 * 0.5 = 1.0 => pre-d_scale = [[4.0, 2.5], [2.5, -1.5]], amax_d = 4.0
+            // d_scale = 0.25 => stored D_e4 = [[1.0 (0x38), 0.625 (0x32)], [0.625 (0x32), -0.375 (0xAC)]]
+            // Check: 0.625 = 1.25 * 2^-1 => exp=6, mant=2 => (6<<3)|2 = 0x32;
+            //       -0.375 = -1.5 * 2^-2 => sign=1, exp=5, mant=4 => 0x80|(5<<3)|4 = 0xAC.
+            std::vector<uint8_t> got_d_e4(4, 0);
+            float got_amax_d = 0.0f;
+            check_cuda(cudaMemcpy(got_d_e4.data(), dD_e4, got_d_e4.size(), cudaMemcpyDeviceToHost), "D2H D_e4");
+            check_cuda(cudaMemcpy(&got_amax_d, dAmaxD, sizeof(float), cudaMemcpyDeviceToHost), "D2H amax_d");
+            const std::vector<uint8_t> expected_d_e4 = {0x38, 0x32, 0x32, 0xAC};
+            for (size_t i = 0; i < 4; ++i) {
+                if (got_d_e4[i] != expected_d_e4[i]) {
+                    std::fprintf(stderr, "Test13 failed: FP8 E4M3 D[%zu]=0x%02x expected=0x%02x\n",
+                                 i, static_cast<unsigned>(got_d_e4[i]), static_cast<unsigned>(expected_d_e4[i]));
+                    return 1;
+                }
+            }
+            if (!allclose_scalar(got_amax_d, 4.0f, 1e-5f, 1e-5f, "FP8 AMAX_D")) {
+                return 1;
+            }
+
+            // Now test E5M2 x E4M3 -> FP32 with A_SCALE=2.0, B_SCALE=0.5, D_SCALE=nullptr
+            const void* null_ptr = nullptr;
+            check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &null_ptr, sizeof(null_ptr)), "clear D_SCALE");
+            check_cublas(
+                cublasLtMatmul(lt, op, &alpha, dA_e5, a_e5_desc, dB_e4, b_e4_desc, &beta, nullptr, nullptr, dD_f32, d_f32_desc, nullptr, nullptr, 0, nullptr),
+                "cublasLtMatmul FP8 E5M2xE4M3->FP32"
+            );
+            // A_e5 = [[1.0, -1.5], [2.0, 0.5]], B_e4 = [[2.0, -0.5], [1.0, 1.5]]
+            // A_e5 * B_e4 = [[0.5, -2.75], [4.5, -0.25]] (col-major: 0.5, 4.5, -2.75, -0.25)
+            std::vector<float> got_d_f32(4, 0.0f);
+            check_cuda(cudaMemcpy(got_d_f32.data(), dD_f32, got_d_f32.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H D_f32");
+            const std::vector<float> expected_d_f32 = {0.5f, 4.5f, -2.75f, -0.25f};
+            if (!allclose(got_d_f32, expected_d_f32, 1e-5f, 1e-5f)) {
+                std::fprintf(stderr, "Test13 failed: FP8 E5M2xE4M3->FP32 mismatch\n");
+                return 1;
+            }
+            std::printf("Test13 OK: cublasLtMatmul FP8 E4M3/E5M2 with scale pointers\n");
+        }
+
+        check_cublas(cublasLtMatrixLayoutDestroy(a_e4_desc), "destroy A_e4");
+        check_cublas(cublasLtMatrixLayoutDestroy(b_e4_desc), "destroy B_e4");
+        check_cublas(cublasLtMatrixLayoutDestroy(a_e5_desc), "destroy A_e5");
+        check_cublas(cublasLtMatrixLayoutDestroy(d_e4_desc), "destroy D_e4");
+        check_cublas(cublasLtMatrixLayoutDestroy(d_f32_desc), "destroy D_f32");
+        check_cublas(cublasLtMatmulDescDestroy(op), "destroy op FP8");
+        check_cublas(cublasLtDestroy(lt), "cublasLtDestroy");
+        check_cuda(cudaFree(dA_e4), "cudaFree A_e4");
+        check_cuda(cudaFree(dB_e4), "cudaFree B_e4");
+        check_cuda(cudaFree(dA_e5), "cudaFree A_e5");
+        check_cuda(cudaFree(dD_e4), "cudaFree D_e4");
+        check_cuda(cudaFree(dD_f32), "cudaFree D_f32");
+        check_cuda(cudaFree(dAScale), "cudaFree a_scale");
+        check_cuda(cudaFree(dBScale), "cudaFree b_scale");
+        check_cuda(cudaFree(dDScale), "cudaFree d_scale");
+        check_cuda(cudaFree(dAmaxD), "cudaFree amax_d");
+    }
+
+    // -------------------------
+    // Test 14: cublasLtMatmul AUX epilogues (GELU_AUX_BIAS & RELU_AUX_BIAS)
+    // -------------------------
+    {
+        constexpr int32_t CUBLASLT_MATRIX_LAYOUT_ORDER = 1;
+        constexpr int32_t CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT = 5;
+        constexpr int32_t CUBLASLT_ORDER_ROW = 1;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_EPILOGUE = 7;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_BIAS_POINTER = 8;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER = 11;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD = 12;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_BATCH_STRIDE = 13;
+        constexpr int32_t CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE = 22;
+        constexpr uint32_t CUBLASLT_EPILOGUE_RELU_AUX_BIAS = 134; // 2 | 4 | 128
+        constexpr uint32_t CUBLASLT_EPILOGUE_GELU_AUX_BIAS = 164; // 32 | 4 | 128
+
+        const int m = 4;
+        const int n = 3;
+        const int k = 3;
+        const int batchCount = 2;
+        const int64_t aux_ld = 8; // padded row-major aux ld
+        const int64_t aux_batch_stride = aux_ld * m;
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+
+        std::vector<float> hA(static_cast<size_t>(batchCount) * m * k);
+        std::vector<float> hB(static_cast<size_t>(batchCount) * k * n);
+        std::vector<float> hBias(static_cast<size_t>(m));
+        for (auto& v : hA) v = rand_f32(rng);
+        for (auto& v : hB) v = rand_f32(rng);
+        for (auto& v : hBias) v = rand_f32(rng);
+
+        float *dA = nullptr, *dB = nullptr, *dD = nullptr, *dBias = nullptr, *dAux = nullptr;
+        uint32_t *dReluBits = nullptr;
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dA), hA.size() * sizeof(float)), "cudaMalloc aux A");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dB), hB.size() * sizeof(float)), "cudaMalloc aux B");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dD), static_cast<size_t>(batchCount) * m * n * sizeof(float)), "cudaMalloc aux D");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dBias), hBias.size() * sizeof(float)), "cudaMalloc aux Bias");
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dAux), static_cast<size_t>(batchCount * aux_batch_stride) * sizeof(float)), "cudaMalloc aux GELU");
+        const int64_t relu_bit_ld = 128; // bits
+        const int64_t relu_bit_stride = relu_bit_ld * m; // bits per batch
+        const size_t relu_words = static_cast<size_t>((batchCount * relu_bit_stride + 31) / 32);
+        check_cuda(cudaMalloc(reinterpret_cast<void**>(&dReluBits), relu_words * sizeof(uint32_t)), "cudaMalloc aux ReLU");
+
+        check_cuda(cudaMemcpy(dA, hA.data(), hA.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D aux A");
+        check_cuda(cudaMemcpy(dB, hB.data(), hB.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D aux B");
+        check_cuda(cudaMemcpy(dBias, hBias.data(), hBias.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D aux Bias");
+        check_cuda(cudaMemset(dAux, 0, static_cast<size_t>(batchCount * aux_batch_stride) * sizeof(float)), "memset aux GELU");
+        // Fill ReLU bitmask with 0xFF to confirm zero bits are explicitly cleared.
+        check_cuda(cudaMemset(dReluBits, 0xFF, relu_words * sizeof(uint32_t)), "memset aux ReLU");
+
+        cublasLtHandle_t lt = nullptr;
+        check_cublas(cublasLtCreate(&lt), "cublasLtCreate");
+        cublasLtMatmulDesc_t op = nullptr;
+        check_cublas(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "cublasLtMatmulDescCreate AUX");
+
+        const void* bias_ptr = dBias;
+        void* aux_ptr = dAux;
+        const int32_t aux_dtype = CUDA_R_32F;
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &CUBLASLT_EPILOGUE_GELU_AUX_BIAS, sizeof(CUBLASLT_EPILOGUE_GELU_AUX_BIAS)), "set GELU_AUX_BIAS");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias_ptr, sizeof(bias_ptr)), "set bias");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &aux_ptr, sizeof(aux_ptr)), "set aux ptr");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &aux_ld, sizeof(aux_ld)), "set aux ld");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_BATCH_STRIDE, &aux_batch_stride, sizeof(aux_batch_stride)), "set aux stride");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE, &aux_dtype, sizeof(aux_dtype)), "set aux dtype");
+
+        int64_t got_aux_ld = 0;
+        size_t written = 0;
+        check_cublas(cublasLtMatmulDescGetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &got_aux_ld, sizeof(got_aux_ld), &written), "get aux ld");
+        if (written != sizeof(got_aux_ld) || got_aux_ld != aux_ld) {
+            std::fprintf(stderr, "Test14 failed: EPILOGUE_AUX_LD GetAttribute mismatch\n");
+            return 1;
+        }
+
+        cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, d_desc = nullptr;
+        check_cublas(cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_32F, m, k, k), "layout aux A");
+        check_cublas(cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_32F, k, n, n), "layout aux B");
+        check_cublas(cublasLtMatrixLayoutCreate(&d_desc, CUDA_R_32F, m, n, n), "layout aux D");
+        for (auto layout : {a_desc, b_desc, d_desc}) {
+            check_cublas(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_ORDER, &CUBLASLT_ORDER_ROW, sizeof(CUBLASLT_ORDER_ROW)), "set row order");
+            check_cublas(cublasLtMatrixLayoutSetAttribute(layout, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batchCount, sizeof(batchCount)), "set batch count");
+        }
+
+        check_cublas(
+            cublasLtMatmul(lt, op, &alpha, dA, a_desc, dB, b_desc, &beta, nullptr, nullptr, dD, d_desc, nullptr, nullptr, 0, nullptr),
+            "cublasLtMatmul GELU_AUX_BIAS"
+        );
+
+        std::vector<float> got_d(static_cast<size_t>(batchCount) * m * n);
+        std::vector<float> got_aux(static_cast<size_t>(batchCount * aux_batch_stride));
+        check_cuda(cudaMemcpy(got_d.data(), dD, got_d.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H GELU D");
+        check_cuda(cudaMemcpy(got_aux.data(), dAux, got_aux.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H GELU Aux");
+
+        auto ref_gelu = [](double x) {
+            constexpr double kSqrtTwoOverPi = 0.7978845608028654;
+            return 0.5 * x * (1.0 + std::tanh(kSqrtTwoOverPi * (x + 0.044715 * x * x * x)));
+        };
+
+        std::vector<float> expected_d(got_d.size(), 0.0f);
+        std::vector<float> expected_aux(got_aux.size(), 0.0f);
+        for (int b = 0; b < batchCount; ++b) {
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < n; ++c) {
+                    double acc = 0.0;
+                    for (int p = 0; p < k; ++p) {
+                        acc += static_cast<double>(hA[static_cast<size_t>(b) * m * k + idx_row_major(r, p, k)]) *
+                               static_cast<double>(hB[static_cast<size_t>(b) * k * n + idx_row_major(p, c, n)]);
+                    }
+                    const double pre = acc + static_cast<double>(hBias[static_cast<size_t>(r)]);
+                    expected_aux[static_cast<size_t>(b * aux_batch_stride) + idx_row_major(r, c, static_cast<int>(aux_ld))] = static_cast<float>(pre);
+                    expected_d[static_cast<size_t>(b) * m * n + idx_row_major(r, c, n)] = static_cast<float>(ref_gelu(pre));
+                }
+            }
+        }
+        if (!allclose(got_d, expected_d, 1e-5f, 1e-5f) || !allclose(got_aux, expected_aux, 1e-5f, 1e-5f)) {
+            std::fprintf(stderr, "Test14 failed: GELU_AUX_BIAS mismatch\n");
+            return 1;
+        }
+
+        // Now test RELU_AUX_BIAS bitmask on the same inputs
+        void* relu_aux_ptr = dReluBits;
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE, &CUBLASLT_EPILOGUE_RELU_AUX_BIAS, sizeof(CUBLASLT_EPILOGUE_RELU_AUX_BIAS)), "set RELU_AUX_BIAS");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &relu_aux_ptr, sizeof(relu_aux_ptr)), "set relu aux ptr");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &relu_bit_ld, sizeof(relu_bit_ld)), "set relu aux ld");
+        check_cublas(cublasLtMatmulDescSetAttribute(op, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_BATCH_STRIDE, &relu_bit_stride, sizeof(relu_bit_stride)), "set relu aux stride");
+
+        check_cublas(
+            cublasLtMatmul(lt, op, &alpha, dA, a_desc, dB, b_desc, &beta, nullptr, nullptr, dD, d_desc, nullptr, nullptr, 0, nullptr),
+            "cublasLtMatmul RELU_AUX_BIAS"
+        );
+        std::vector<float> got_relu_d(got_d.size());
+        std::vector<uint32_t> got_relu_bits(relu_words, 0);
+        check_cuda(cudaMemcpy(got_relu_d.data(), dD, got_relu_d.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H ReLU D");
+        check_cuda(cudaMemcpy(got_relu_bits.data(), dReluBits, got_relu_bits.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H ReLU Bits");
+
+        for (int b = 0; b < batchCount; ++b) {
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < n; ++c) {
+                    const float pre = expected_aux[static_cast<size_t>(b * aux_batch_stride) + idx_row_major(r, c, static_cast<int>(aux_ld))];
+                    const float exp_relu = pre > 0.0f ? pre : 0.0f;
+                    const float actual_relu = got_relu_d[static_cast<size_t>(b) * m * n + idx_row_major(r, c, n)];
+                    if (!allclose_scalar(actual_relu, exp_relu, 1e-5f, 1e-5f, "RELU_AUX_BIAS D")) {
+                        return 1;
+                    }
+                    const uint64_t bit_idx = static_cast<uint64_t>(b * relu_bit_stride) + static_cast<uint64_t>(r) * static_cast<uint64_t>(relu_bit_ld) + static_cast<uint64_t>(c);
+                    const uint32_t got_bit = (got_relu_bits[static_cast<size_t>(bit_idx >> 5)] >> (bit_idx & 31u)) & 1u;
+                    const uint32_t exp_bit = (pre > 0.0f) ? 1u : 0u;
+                    if (got_bit != exp_bit) {
+                        std::fprintf(stderr, "Test14 failed: RELU_AUX_BIAS bit mismatch at (b=%d,r=%d,c=%d): got=%u expected=%u (pre=%g)\n",
+                                     b, r, c, got_bit, exp_bit, pre);
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        check_cublas(cublasLtMatrixLayoutDestroy(a_desc), "destroy aux A");
+        check_cublas(cublasLtMatrixLayoutDestroy(b_desc), "destroy aux B");
+        check_cublas(cublasLtMatrixLayoutDestroy(d_desc), "destroy aux D");
+        check_cublas(cublasLtMatmulDescDestroy(op), "destroy op AUX");
+        check_cublas(cublasLtDestroy(lt), "cublasLtDestroy");
+        check_cuda(cudaFree(dA), "cudaFree aux A");
+        check_cuda(cudaFree(dB), "cudaFree aux B");
+        check_cuda(cudaFree(dD), "cudaFree aux D");
+        check_cuda(cudaFree(dBias), "cudaFree aux Bias");
+        check_cuda(cudaFree(dAux), "cudaFree aux GELU");
+        check_cuda(cudaFree(dReluBits), "cudaFree aux ReLU");
+        std::printf("Test14 OK: cublasLtMatmul AUX epilogues (GELU_AUX_BIAS & RELU_AUX_BIAS)\n");
+    }
+
+    // -------------------------
+    // Test 15: cublasGemmGroupedBatchedEx (MoE multi-group GEMM)
+    // -------------------------
+    {
+        const int group_count = 3;
+        const cublasOperation_t transa[group_count] = {CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_OP_N};
+        const cublasOperation_t transb[group_count] = {CUBLAS_OP_N, CUBLAS_OP_N, CUBLAS_OP_T};
+        const int m_arr[group_count] = {3, 4, 2};
+        const int n_arr[group_count] = {2, 3, 5};
+        const int k_arr[group_count] = {4, 2, 3};
+        const int lda_arr[group_count] = {5, 3, 4}; // padded
+        const int ldb_arr[group_count] = {6, 4, 7}; // padded
+        const int ldc_arr[group_count] = {4, 6, 3}; // padded
+        const float alpha_arr[group_count] = {1.0f, -0.5f, 1.5f};
+        const float beta_arr[group_count] = {0.0f, 0.25f, -0.75f};
+        const int group_size[group_count] = {2, 1, 3};
+        const int total_batches = 6;
+
+        std::vector<std::vector<float>> hA(total_batches), hB(total_batches), hC(total_batches), expected(total_batches);
+        std::vector<float*> dA(total_batches), dB(total_batches), dC(total_batches);
+        std::vector<const void*> Aarray(total_batches), Barray(total_batches);
+        std::vector<void*> Carray(total_batches);
+
+        int idx = 0;
+        for (int g = 0; g < group_count; ++g) {
+            const int a_cols = (transa[g] == CUBLAS_OP_N) ? k_arr[g] : m_arr[g];
+            const int b_cols = (transb[g] == CUBLAS_OP_N) ? n_arr[g] : k_arr[g];
+            for (int j = 0; j < group_size[g]; ++j, ++idx) {
+                hA[idx].resize(static_cast<size_t>(lda_arr[g]) * a_cols);
+                hB[idx].resize(static_cast<size_t>(ldb_arr[g]) * b_cols);
+                hC[idx].resize(static_cast<size_t>(ldc_arr[g]) * n_arr[g]);
+                for (auto& v : hA[idx]) v = rand_f32(rng);
+                for (auto& v : hB[idx]) v = rand_f32(rng);
+                for (auto& v : hC[idx]) v = rand_f32(rng);
+
+                expected[idx] = hC[idx];
+                gemm_ref_col_major(transa[g], transb[g], m_arr[g], n_arr[g], k_arr[g],
+                                   alpha_arr[g], hA[idx].data(), lda_arr[g],
+                                   hB[idx].data(), ldb_arr[g],
+                                   beta_arr[g], hC[idx].data(), ldc_arr[g],
+                                   expected[idx].data());
+
+                check_cuda(cudaMalloc(reinterpret_cast<void**>(&dA[idx]), hA[idx].size() * sizeof(float)), "cudaMalloc grp A");
+                check_cuda(cudaMalloc(reinterpret_cast<void**>(&dB[idx]), hB[idx].size() * sizeof(float)), "cudaMalloc grp B");
+                check_cuda(cudaMalloc(reinterpret_cast<void**>(&dC[idx]), hC[idx].size() * sizeof(float)), "cudaMalloc grp C");
+                check_cuda(cudaMemcpy(dA[idx], hA[idx].data(), hA[idx].size() * sizeof(float), cudaMemcpyHostToDevice), "H2D grp A");
+                check_cuda(cudaMemcpy(dB[idx], hB[idx].data(), hB[idx].size() * sizeof(float), cudaMemcpyHostToDevice), "H2D grp B");
+                check_cuda(cudaMemcpy(dC[idx], hC[idx].data(), hC[idx].size() * sizeof(float), cudaMemcpyHostToDevice), "H2D grp C");
+                Aarray[idx] = dA[idx];
+                Barray[idx] = dB[idx];
+                Carray[idx] = dC[idx];
+            }
+        }
+
+        cublasHandle_t handle = nullptr;
+        check_cublas(cublasCreate_v2(&handle), "cublasCreate_v2");
+
+        check_cublas(
+            cublasGemmGroupedBatchedEx(
+                handle, transa, transb, m_arr, n_arr, k_arr,
+                alpha_arr, Aarray.data(), CUDA_R_32F, lda_arr,
+                Barray.data(), CUDA_R_32F, ldb_arr,
+                beta_arr, Carray.data(), CUDA_R_32F, ldc_arr,
+                group_count, group_size, CUBLAS_COMPUTE_32F
+            ),
+            "cublasGemmGroupedBatchedEx"
+        );
+
+        for (int b = 0; b < total_batches; ++b) {
+            std::vector<float> got(hC[b].size());
+            check_cuda(cudaMemcpy(got.data(), dC[b], got.size() * sizeof(float), cudaMemcpyDeviceToHost), "D2H grp C");
+            if (!allclose(got, expected[b], 1e-5f, 1e-5f)) {
+                std::fprintf(stderr, "Test15 failed: cublasGemmGroupedBatchedEx mismatch at batch=%d\n", b);
+                return 1;
+            }
+        }
+
+        // Edge cases: group_count=0 succeeds; group_count<0 fails with INVALID_VALUE.
+        check_cublas(
+            cublasGemmGroupedBatchedEx(
+                handle, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, CUDA_R_32F, nullptr,
+                nullptr, CUDA_R_32F, nullptr,
+                nullptr, nullptr, CUDA_R_32F, nullptr,
+                0, nullptr, CUBLAS_COMPUTE_32F
+            ),
+            "cublasGemmGroupedBatchedEx group_count=0"
+        );
+        if (cublasGemmGroupedBatchedEx(
+                handle, transa, transb, m_arr, n_arr, k_arr,
+                alpha_arr, Aarray.data(), CUDA_R_32F, lda_arr,
+                Barray.data(), CUDA_R_32F, ldb_arr,
+                beta_arr, Carray.data(), CUDA_R_32F, ldc_arr,
+                -1, group_size, CUBLAS_COMPUTE_32F) != CUBLAS_STATUS_INVALID_VALUE) {
+            std::fprintf(stderr, "Test15 failed: group_count=-1 was accepted\n");
+            return 1;
+        }
+
+        check_cublas(cublasDestroy_v2(handle), "cublasDestroy_v2");
+        for (int b = 0; b < total_batches; ++b) {
+            check_cuda(cudaFree(dA[b]), "cudaFree grp A");
+            check_cuda(cudaFree(dB[b]), "cudaFree grp B");
+            check_cuda(cudaFree(dC[b]), "cudaFree grp C");
+        }
+        std::printf("Test15 OK: cublasGemmGroupedBatchedEx\n");
+    }
+
     std::printf("All FakeGPU CPU simulation tests passed.\n");
     return 0;
 }

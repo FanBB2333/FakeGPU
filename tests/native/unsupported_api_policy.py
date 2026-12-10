@@ -115,6 +115,28 @@ unsupported_launch_results = {
     "runtime_graph": cudart.cudaGraphLaunch(ctypes.c_void_p(1), None),
     "driver_graph": driver.cuGraphLaunch(ctypes.c_void_p(1), None),
 }
+# CUDA arrays have opaque handles. A one-byte array-to-host copy exercises
+# the policy branch independently of the pitched-pointer copy regression.
+class Pitched(ctypes.Structure):
+    _fields_ = [("ptr", ctypes.c_void_p), ("pitch", ctypes.c_size_t),
+                ("xsize", ctypes.c_size_t), ("ysize", ctypes.c_size_t)]
+
+
+class Copy3D(ctypes.Structure):
+    _fields_ = [("srcArray", ctypes.c_void_p), ("srcPos", ctypes.c_size_t * 3), ("srcPtr", Pitched),
+                ("dstArray", ctypes.c_void_p), ("dstPos", ctypes.c_size_t * 3), ("dstPtr", Pitched),
+                ("extent", ctypes.c_size_t * 3), ("kind", ctypes.c_int)]
+
+
+channel = (ctypes.c_int * 5)(8, 0, 0, 0, 1)
+array = ctypes.c_void_p()
+assert cudart.cudaMallocArray(ctypes.byref(array), ctypes.byref(channel), ctypes.c_size_t(1), ctypes.c_size_t(1), 0) == 0
+output = ctypes.c_ubyte(42)
+copy = Copy3D(srcArray=array, dstPtr=Pitched(ctypes.addressof(output), 1, 1, 1),
+              extent=(ctypes.c_size_t * 3)(1, 1, 1), kind=2)
+array_results = [cudart.cudaMemcpy3D(ctypes.byref(copy)),
+                 cudart.cudaMemcpy3DAsync(ctypes.byref(copy), None)]
+assert output.value == 42 and cudart.cudaFreeArray(array) == 0
 print(json.dumps({
     "runtime_results": runtime_results,
     "runtime_error_name": cudart.cudaGetErrorName(
@@ -125,6 +147,7 @@ print(json.dumps({
     "driver_error_name": driver_error_name.value.decode("utf-8"),
     "unsupported_launch_results": unsupported_launch_results,
     "callback_results": callback_results,
+    "array_results": array_results,
 }))
 """
 
@@ -176,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{completed.stderr}"
             )
         payload = json.loads(completed.stdout)
-        callback_result = 801 if policy == "error" else 0
+        policy_result = 801 if policy == "error" else 0
         if payload != {
             "runtime_results": [98, 98],
             "runtime_error_name": "cudaErrorInvalidDeviceFunction",
@@ -186,13 +209,14 @@ def main(argv: list[str] | None = None) -> int:
             "unsupported_launch_results": {
                 "legacy": 801,
                 "cooperative": 801,
-                "runtime_graph": 801,
+                "runtime_graph": 1,
                 "driver_graph": 801,
             },
-            "callback_results": [callback_result, callback_result],
+            "callback_results": [policy_result, policy_result],
+            "array_results": [policy_result, policy_result],
         }:
             raise AssertionError(
-                f"policy {policy} accepted an invalid kernel handle: {payload!r}"
+                f"unexpected results for policy {policy}: {payload!r}"
             )
         runtime_warning_count = completed.stderr.count(
             "[FakeGPU] warning: cudaLaunchKernel"
@@ -216,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"0/0/{expected_callback_warnings}: {completed.stderr!r}"
             )
 
-    print("invalid kernel handles rejected under allow, warn and error policies")
+    print("kernel, callback and CUDA array copy policies passed for allow, warn and error")
     return 0
 
 

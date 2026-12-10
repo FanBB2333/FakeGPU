@@ -332,6 +332,10 @@ def test_events_survive_rotation_and_restart(tmp_path, monkeypatch):
     second = MachineService(MachinePaths(tmp_path))
     assert second.emit("daemon.started", "three")["seq"] == 3
     assert [event["message"] for event in second.events()] == ["one", "two", "three"]
+    assert [event["seq"] for event in second.events(limit=2)] == [2, 3]
+    assert [event["seq"] for event in second.events(after=0, limit=2)] == [1, 2]
+    assert [event["seq"] for event in second.events(after=1, limit=1)] == [2]
+    assert second.events(limit=0) == []
 
 
 def test_attach_requires_a_running_daemon(tmp_path):

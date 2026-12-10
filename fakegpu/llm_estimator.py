@@ -499,7 +499,13 @@ def inspect_safetensors_checkpoint(
 ) -> dict[str, Any]:
     """Read safetensors headers without loading tensor payloads."""
 
-    root = Path(model_dir).expanduser().resolve()
+    report, _ = _inspect_checkpoint(Path(model_dir).expanduser().resolve(), files)
+    return report
+
+
+def _inspect_checkpoint(
+    root: Path, files: Sequence[str] | None = None,
+) -> tuple[dict[str, Any], Path]:
     index_path = root / "model.safetensors.index.json"
     if files is not None:
         shard_names = sorted({str(value) for value in files})
@@ -597,7 +603,7 @@ def inspect_safetensors_checkpoint(
         "checkpoint_bytes": checkpoint_bytes,
         "dtype_bytes": dict(sorted(dtype_bytes.items())),
         "source": "safetensors_headers",
-    }
+    }, root / shard_names[0]
 
 
 def estimate_decoder_inference(
@@ -625,6 +631,11 @@ def estimate_decoder_inference(
     logits_to_keep: int = 0,
     mla_kv_cache_layout: str = "auto",
     kv_cache_group_size: int = DEFAULT_KV_QUANTIZATION_GROUP_SIZE,
+    image_count: int = 0,
+    image_height: int | None = None,
+    image_width: int | None = None,
+    simulate_allocator: bool = False,
+    alloc_conf: str | None = None,
 ) -> dict[str, Any]:
     """Estimate decoder-only inference memory, communication, and FLOPs.
 
@@ -666,6 +677,26 @@ def estimate_decoder_inference(
         )
     if attention_implementation not in {"eager", "sdpa"}:
         raise ValueError("attention_implementation must be 'eager' or 'sdpa'")
+    if (
+        not isinstance(image_count, int)
+        or isinstance(image_count, bool)
+        or image_count < 0
+    ):
+        raise ValueError("image_count must be a non-negative integer")
+    for dim_name, dim_value in (
+        ("image_height", image_height),
+        ("image_width", image_width),
+    ):
+        if dim_value is not None and (
+            not isinstance(dim_value, int)
+            or isinstance(dim_value, bool)
+            or dim_value <= 0
+        ):
+            raise ValueError(f"{dim_name} must be a positive integer")
+    if not isinstance(simulate_allocator, bool):
+        raise ValueError("simulate_allocator must be a boolean")
+    if alloc_conf is not None and not isinstance(alloc_conf, str):
+        raise ValueError("alloc_conf must be a string")
 
     root = Path(model_dir).expanduser().resolve()
     config_path = root / "config.json"
@@ -678,7 +709,7 @@ def estimate_decoder_inference(
     if not isinstance(decoder_config, dict):
         raise ValueError("text_config must be an object")
     _require_attention_only_decoder(decoder_config)
-    checkpoint = inspect_safetensors_checkpoint(root)
+    checkpoint, first_shard = _inspect_checkpoint(root)
     dimensions = _decoder_dimensions(decoder_config)
     sliding_layout = _sliding_window_layout(
         decoder_config
@@ -713,7 +744,7 @@ def estimate_decoder_inference(
         dtype_config.get(key) for key in ("dtype", "torch_dtype")
     ):
         # transformers' dtype="auto" falls back to the checkpoint's weights.
-        auto_fallback = _first_floating_checkpoint_dtype(root) or auto_fallback
+        auto_fallback = _first_floating_checkpoint_dtype(first_shard) or auto_fallback
     selected_dtype = _normalize_dtype(
         dtype,
         config=dtype_config,
@@ -750,12 +781,38 @@ def estimate_decoder_inference(
     )
     parameter_bytes = base_parameter_bytes + adapter_parameter_bytes
 
+    vision_report: dict[str, Any] | None = None
+    if image_count > 0:
+        raw_vision_config = config.get("vision_config")
+        if not has_vision_encoder or not isinstance(raw_vision_config, Mapping) or not raw_vision_config:
+            raise ValueError(
+                "image_count > 0 requires a model config with a non-empty vision_config object"
+            )
+        vision_report = _estimate_vision_encoder_and_projector(
+            config=config,
+            vision_config=raw_vision_config,
+            decoder_hidden_size=int(dimensions["hidden_size"]),
+            batch_size=batch_size,
+            image_count=image_count,
+            image_height=image_height,
+            image_width=image_width,
+            element_bytes=element_bytes,
+            attention_implementation=attention_implementation,
+        )
+    effective_prompt_tokens = (
+        prompt_tokens + int(vision_report["visual_tokens_per_sequence"])
+        if vision_report is not None
+        else prompt_tokens
+    )
+    if vision_report is not None:
+        vision_report["effective_decoder_prompt_tokens"] = effective_prompt_tokens
+
     kv_cache = estimate_kv_cache_memory(
         num_hidden_layers=int(dimensions["num_hidden_layers"]),
         num_key_value_heads=int(dimensions["num_key_value_heads"]),
         head_dim=int(dimensions["head_dim"]),
         batch_size=batch_size,
-        prompt_tokens=prompt_tokens,
+        prompt_tokens=effective_prompt_tokens,
         generated_tokens=generated_tokens,
         element_bytes=element_bytes,
         strategy=kv_cache_strategy,
@@ -776,13 +833,13 @@ def estimate_decoder_inference(
         quantized_group_size=kv_cache_group_size,
     )
     prefill_key_tokens = _effective_context_tokens(
-        prompt_tokens,
+        effective_prompt_tokens,
         window_tokens=kv_cache_window_tokens,
     )
     prefill_flops = _forward_matmul_flops(
         dimensions,
         batch_size=batch_size,
-        query_tokens=prompt_tokens,
+        query_tokens=effective_prompt_tokens,
         key_tokens=prefill_key_tokens,
         logits_to_keep=logits_to_keep,
     )
@@ -791,7 +848,7 @@ def estimate_decoder_inference(
     decode_step_specs: list[tuple[int, int, int, int]] = []
     if include_decode_steps or not use_cache:
         for step in range(decode_step_count):
-            logical_key_tokens = prompt_tokens + step + 1
+            logical_key_tokens = effective_prompt_tokens + step + 1
             key_tokens = _effective_context_tokens(
                 logical_key_tokens,
                 window_tokens=kv_cache_window_tokens,
@@ -822,7 +879,7 @@ def estimate_decoder_inference(
         sum(spec[1] for spec in decode_step_specs)
         if not use_cache
         else _sum_decode_context_tokens(
-            prompt_tokens,
+            effective_prompt_tokens,
             decode_step_count,
             window_tokens=kv_cache_window_tokens,
         )
@@ -850,7 +907,7 @@ def estimate_decoder_inference(
     else:
         total_decode_flops = sum(spec[3] for spec in decode_step_specs)
     final_key_tokens = _effective_context_tokens(
-        prompt_tokens + decode_step_count,
+        effective_prompt_tokens + decode_step_count,
         window_tokens=kv_cache_window_tokens,
     )
     decode_query_tokens = 1 if use_cache else final_key_tokens
@@ -859,7 +916,7 @@ def estimate_decoder_inference(
     prefill_transient = _forward_transient_bytes(
         dimensions,
         batch_size=batch_size,
-        query_tokens=prompt_tokens,
+        query_tokens=effective_prompt_tokens,
         key_tokens=prefill_key_tokens,
         element_bytes=element_bytes,
         attention_implementation=attention_implementation,
@@ -905,7 +962,7 @@ def estimate_decoder_inference(
             )
             for key, value in transient.items():
                 decode_transient_sum[key] += value
-    input_bytes = batch_size * prompt_tokens * 8
+    input_bytes = batch_size * effective_prompt_tokens * 8
     prefill_peak = (
         parameter_bytes
         + input_bytes
@@ -918,13 +975,21 @@ def estimate_decoder_inference(
         + kv_cache_final
         + decode_transient["peak_bytes"]
     )
-    tensor_peak = max(prefill_peak, decode_peak)
+    vision_peak = (
+        parameter_bytes + int(vision_report["peak_activation_bytes"])
+        if vision_report is not None
+        else 0
+    )
+    tensor_peak = max(vision_peak, prefill_peak, decode_peak)
 
-    total_flops = prefill_flops + total_decode_flops
+    vision_flops_total = (
+        int(vision_report["total_flops"]) if vision_report is not None else 0
+    )
+    total_flops = vision_flops_total + prefill_flops + total_decode_flops
     communication = _expert_parallel_communication(
         dimensions,
         batch_size=batch_size,
-        prompt_tokens=prompt_tokens,
+        prompt_tokens=effective_prompt_tokens,
         decode_forward_steps=decode_step_count,
         element_bytes=element_bytes,
         expert_parallel_size=expert_parallel_size,
@@ -955,10 +1020,11 @@ def estimate_decoder_inference(
 
     model_kind = str(dimensions["model_kind"])
     attention_kind = str(dimensions["attention_kind"])
+    vision_unmodeled = has_vision_encoder and vision_report is None
     unmodeled_components = [
         "cuda_context_and_loaded_modules",
         "caching_allocator_fragmentation",
-        *(VISION_UNMODELED_COMPONENTS if has_vision_encoder else ()),
+        *(VISION_UNMODELED_COMPONENTS if vision_unmodeled else ()),
         (
             "backend_fused_attention_workspace"
             if attention_implementation == "sdpa"
@@ -992,13 +1058,17 @@ def estimate_decoder_inference(
         "total_flops": total_flops,
         "model_kind": model_kind,
     }
+    if vision_report is not None:
+        compute_report["vision_encoder_flops"] = int(vision_report["encoder_flops"])
+        compute_report["projector_flops"] = int(vision_report["projector_flops"])
+        compute_report["vision_flops_total"] = vision_flops_total
     if not include_decode_steps:
         compute_report["decode_steps_included"] = False
         compute_report["decode_step_summary"] = {
             "count": decode_step_count,
             "first_key_tokens": (
                 _effective_context_tokens(
-                    prompt_tokens + 1,
+                    effective_prompt_tokens + 1,
                     window_tokens=kv_cache_window_tokens,
                 )
                 if decode_step_count
@@ -1174,8 +1244,56 @@ def estimate_decoder_inference(
             "Runtime storage counts the declared tied input/output embedding once; "
             "checkpoint storage still includes both serialized tensors."
         )
-    if has_vision_encoder:
+    if vision_report is not None:
+        report["vision"] = vision_report
+        report["inputs"]["image_count"] = image_count
+        report["inputs"]["image_height"] = vision_report["image_height"]
+        report["inputs"]["image_width"] = vision_report["image_width"]
+        report["memory"]["vision_activation_bytes"] = int(
+            vision_report["peak_activation_bytes"]
+        )
+        report["memory"]["estimated_vision_tensor_peak_bytes"] = vision_peak
+        vision_phase = {
+            "phase": "vision_encode",
+            "peak_bytes": vision_peak + runtime_overhead_bytes,
+            "tensor_peak_bytes": vision_peak,
+            "process_peak_bytes": vision_peak + runtime_overhead_bytes,
+            "components": {
+                "parameters": parameter_bytes,
+                "vision_activations": int(vision_report["peak_activation_bytes"]),
+                "runtime_overhead": runtime_overhead_bytes,
+            },
+        }
+        report["memory_timeline"]["phases"].insert(0, vision_phase)
+        peak_phase_entry = max(
+            report["memory_timeline"]["phases"],
+            key=lambda item: item["tensor_peak_bytes"],
+        )
+        report["memory_timeline"]["peak_phase"] = peak_phase_entry["phase"]
+        report["notes"].append(
+            "Vision encoder and multimodal projector activations, FLOPs, and "
+            "merged visual tokens inserted into the decoder prompt are modeled analytically."
+        )
+    if has_vision_encoder and vision_report is None:
         report["notes"].append(VISION_ESTIMATE_WARNING)
+    if simulate_allocator:
+        from ._allocator_replay import (
+            build_llm_lifecycle_events,
+            replay_allocator_events,
+            resolve_replay_capacity_bytes,
+        )
+
+        capacity_bytes, capacity_source = resolve_replay_capacity_bytes(
+            tensor_peak + runtime_overhead_bytes,
+            target_profile=target_profile,
+        )
+        replay_result = replay_allocator_events(
+            build_llm_lifecycle_events(report),
+            device_memory_bytes=capacity_bytes,
+            alloc_conf=alloc_conf,
+        )
+        replay_result["capacity_source"] = capacity_source
+        report["allocator_simulation"] = replay_result
     return report
 
 
@@ -1648,18 +1766,12 @@ def _moe_layer_count(
     )
 
 
-def _first_floating_checkpoint_dtype(root: Path) -> str | None:
+def _first_floating_checkpoint_dtype(first_shard: Path) -> str | None:
     """Mirror transformers' dtype="auto" fallback for configs without dtype.
 
     transformers reads the first shard and returns the dtype of the first
     floating, non-FP8 tensor in safetensors' sorted key order.
     """
-    index_path = root / "model.safetensors.index.json"
-    if index_path.is_file():
-        weight_map = json.loads(index_path.read_text(encoding="utf-8"))["weight_map"]
-        first_shard = root / sorted({str(name) for name in weight_map.values()})[0]
-    else:
-        first_shard = sorted(root.glob("*.safetensors"))[0]
     floating = {"F16": "float16", "BF16": "bfloat16", "F32": "float32", "F64": "float64"}
     header = _read_safetensors_header(first_shard)
     for name in sorted(header):
@@ -2148,3 +2260,237 @@ def _estimated_matmul_launches(
     return forward_steps * (
         attention_launches + dense_mlp_launches + moe_launches + 1
     )
+
+
+def _pair_positive_int(
+    value: Any,
+    *,
+    name: str,
+) -> tuple[int, int] | None:
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return int(value), int(value)
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(
+            isinstance(v, int) and not isinstance(v, bool) and v > 0
+            for v in value
+        )
+    ):
+        return int(value[0]), int(value[1])
+    raise ValueError(f"vision_config.{name} must be a positive integer or pair of positive integers")
+
+
+def _estimate_vision_encoder_and_projector(
+    *,
+    config: Mapping[str, Any],
+    vision_config: Mapping[str, Any],
+    decoder_hidden_size: int,
+    batch_size: int,
+    image_count: int,
+    image_height: int | None,
+    image_width: int | None,
+    element_bytes: int,
+    attention_implementation: str,
+) -> dict[str, Any]:
+    """Model ViT/SigLIP/Qwen-VL vision encoder and multimodal projector."""
+
+    v_hidden = _first_positive_integer(
+        vision_config,
+        ("hidden_size", "embed_dim", "dim", "d_model"),
+    )
+    if not v_hidden:
+        raise ValueError(
+            "vision_config must declare a positive hidden_size (or embed_dim/dim/d_model)"
+        )
+    v_layers = (
+        _first_positive_integer(
+            vision_config,
+            ("num_hidden_layers", "depth", "num_layers"),
+        )
+        or 12
+    )
+    v_heads = (
+        _first_positive_integer(
+            vision_config,
+            ("num_attention_heads", "num_heads", "attention_heads"),
+        )
+        or max(1, v_hidden // 64)
+    )
+    v_head_dim = _first_positive_integer(vision_config, ("head_dim",)) or max(
+        1, v_hidden // v_heads
+    )
+    raw_mlp_ratio = vision_config.get("mlp_ratio")
+    mlp_ratio = (
+        float(raw_mlp_ratio)
+        if isinstance(raw_mlp_ratio, (int, float))
+        and not isinstance(raw_mlp_ratio, bool)
+        and raw_mlp_ratio > 0
+        else 4.0
+    )
+    v_inter = (
+        _first_positive_integer(
+            vision_config,
+            ("intermediate_size", "mlp_dim"),
+        )
+        or max(1, int(round(v_hidden * mlp_ratio)))
+    )
+
+    patch_pair = _pair_positive_int(
+        vision_config.get("patch_size", vision_config.get("spatial_patch_size")),
+        name="patch_size",
+    )
+    patch_h, patch_w = patch_pair if patch_pair is not None else (14, 14)
+
+    cfg_image_pair = _pair_positive_int(
+        vision_config.get("image_size"),
+        name="image_size",
+    )
+    default_h, default_w = cfg_image_pair if cfg_image_pair is not None else (384, 384)
+    eff_h = int(image_height) if image_height is not None else default_h
+    eff_w = int(image_width) if image_width is not None else default_w
+
+    spatial_merge_size = (
+        _first_positive_integer(
+            vision_config,
+            ("spatial_merge_size", "merge_size", "downsample_ratio"),
+        )
+        or _first_positive_integer(
+            config,
+            ("spatial_merge_size", "merge_size", "downsample_ratio"),
+        )
+        or 1
+    )
+    in_channels = (
+        _first_positive_integer(vision_config, ("in_channels", "num_channels"))
+        or 3
+    )
+    out_hidden_size = (
+        _first_positive_integer(
+            vision_config,
+            ("out_hidden_size", "projection_dim"),
+        )
+        or decoder_hidden_size
+    )
+
+    patches_h = math.ceil(eff_h / patch_h)
+    patches_w = math.ceil(eff_w / patch_w)
+    visual_patches_per_image = patches_h * patches_w
+    tokens_h = math.ceil(patches_h / spatial_merge_size)
+    tokens_w = math.ceil(patches_w / spatial_merge_size)
+    visual_tokens_per_image = tokens_h * tokens_w
+    visual_tokens_per_sequence = image_count * visual_tokens_per_image
+    visual_tokens_total = batch_size * visual_tokens_per_sequence
+    total_images = batch_size * image_count
+
+    # Vision Encoder transient activation bytes (peak across attention & MLP).
+    pixel_input_bytes = total_images * in_channels * eff_h * eff_w * element_bytes
+    patch_embed_bytes = (
+        total_images * visual_patches_per_image * v_hidden * element_bytes
+    )
+    proj_width = v_heads * v_head_dim
+    qkv_bytes = (
+        3 * total_images * visual_patches_per_image * proj_width * element_bytes
+    )
+    attn_out_bytes = (
+        total_images * visual_patches_per_image * proj_width * element_bytes
+    )
+    score_bytes = (
+        total_images
+        * v_heads
+        * visual_patches_per_image
+        * visual_patches_per_image
+        * element_bytes
+    )
+    vision_attention_bytes = patch_embed_bytes + qkv_bytes + attn_out_bytes + (
+        2 * score_bytes if attention_implementation == "eager" else 0
+    )
+    vision_mlp_bytes = (
+        patch_embed_bytes
+        + 2 * total_images * visual_patches_per_image * v_inter * element_bytes
+    )
+    encoder_peak_activation_bytes = pixel_input_bytes + max(
+        vision_attention_bytes, vision_mlp_bytes
+    )
+
+    # Multimodal projector (spatial merge + 2-layer MLP to decoder hidden size).
+    merge_factor = spatial_merge_size * spatial_merge_size
+    proj_in_dim = v_hidden * merge_factor
+    proj_mid_dim = max(proj_in_dim, out_hidden_size)
+    proj_out_dim = out_hidden_size
+    projector_peak_activation_bytes = (
+        visual_tokens_total
+        * (proj_in_dim + proj_mid_dim + proj_out_dim)
+        * element_bytes
+    )
+    peak_activation_bytes = max(
+        encoder_peak_activation_bytes, projector_peak_activation_bytes
+    )
+
+    # Matrix multiply FLOPs (2 FLOPs per MAC).
+    patch_embed_flops = (
+        2
+        * total_images
+        * visual_patches_per_image
+        * (in_channels * patch_h * patch_w)
+        * v_hidden
+    )
+    qkv_o_flops_per_layer = (
+        8 * total_images * visual_patches_per_image * v_hidden * proj_width
+    )
+    attn_flops_per_layer = (
+        4
+        * total_images
+        * v_heads
+        * visual_patches_per_image
+        * visual_patches_per_image
+        * v_head_dim
+    )
+    mlp_flops_per_layer = (
+        4 * total_images * visual_patches_per_image * v_hidden * v_inter
+    )
+    encoder_flops = patch_embed_flops + v_layers * (
+        qkv_o_flops_per_layer + attn_flops_per_layer + mlp_flops_per_layer
+    )
+    projector_flops = (
+        2 * visual_tokens_total * proj_in_dim * proj_mid_dim
+        + 2 * visual_tokens_total * proj_mid_dim * proj_out_dim
+    )
+    total_flops = encoder_flops + projector_flops
+
+    return {
+        "enabled": True,
+        "reliability": "Modeled",
+        "model_type": str(
+            vision_config.get("model_type")
+            or config.get("model_type")
+            or "vision_encoder"
+        ),
+        "image_count": image_count,
+        "image_height": eff_h,
+        "image_width": eff_w,
+        "patch_size": patch_h if patch_h == patch_w else [patch_h, patch_w],
+        "spatial_merge_size": spatial_merge_size,
+        "hidden_size": v_hidden,
+        "intermediate_size": v_inter,
+        "num_hidden_layers": v_layers,
+        "num_attention_heads": v_heads,
+        "head_dim": v_head_dim,
+        "projector_in_dim": proj_in_dim,
+        "projector_out_dim": proj_out_dim,
+        "visual_patches_per_image": visual_patches_per_image,
+        "visual_tokens_per_image": visual_tokens_per_image,
+        "visual_tokens_per_sequence": visual_tokens_per_sequence,
+        "visual_tokens_total": visual_tokens_total,
+        "pixel_input_bytes": pixel_input_bytes,
+        "encoder_attention_bytes": vision_attention_bytes,
+        "encoder_mlp_bytes": vision_mlp_bytes,
+        "encoder_peak_activation_bytes": encoder_peak_activation_bytes,
+        "projector_peak_activation_bytes": projector_peak_activation_bytes,
+        "peak_activation_bytes": peak_activation_bytes,
+        "encoder_flops": encoder_flops,
+        "projector_flops": projector_flops,
+        "total_flops": total_flops,
+    }

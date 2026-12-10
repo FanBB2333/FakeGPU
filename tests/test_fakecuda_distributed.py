@@ -150,7 +150,8 @@ def _torchrun(tmp_path: Path, body: str, nproc: int = 3) -> dict[int, dict]:
         # from ranks sharing stdout can interleave.
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), f"rank{rank}.json"), "w") as out:
             json.dump(results, out, sort_keys=True)
-        dist.destroy_process_group()
+        dist.destroy_process_group(dist.group.WORLD)
+        assert not dist.is_initialized()
     """), encoding="utf-8")
     completed = subprocess.run(
         [sys.executable, "-m", "fakegpu", "run", "--gpu", f"a100x{nproc}", "--no-summary", "--",
@@ -313,6 +314,10 @@ def test_simulated_subgroups_report_their_own_rank_and_size(tmp_path: Path) -> N
         results["world"] = [dist.get_rank(), dist.get_world_size()]
         results["tensor_parallel"] = [dist.get_rank(tensor_parallel), dist.get_world_size(tensor_parallel)]
         results["other"] = [dist.get_rank(other), dist.get_world_size(other)]
+        gathered = [None] * 5
+        dist.all_gather_object(gathered, "member", group=tensor_parallel)
+        dist.all_gather_object(gathered, "nonmember", group=other)
+        results["gathered"] = gathered
         current, _ = dist.new_subgroups(group_size=2)
         results["subgroup"] = [dist.get_rank(current), dist.get_world_size(current)]
         from torch.distributed.device_mesh import init_device_mesh
@@ -321,7 +326,7 @@ def test_simulated_subgroups_report_their_own_rank_and_size(tmp_path: Path) -> N
     """)
     assert results.pop("reinit")[0] == "ValueError"
     assert results == {"world": [5, 8], "tensor_parallel": [1, 4], "other": [-1, -1], "subgroup": [1, 2],
-                       "mesh_tp": [1, 4]}
+                       "mesh_tp": [1, 4], "gathered": ["member"] * 4 + [None]}
 
 
 def test_simulated_subgroups_may_name_a_backend(tmp_path: Path) -> None:
@@ -331,6 +336,20 @@ def test_simulated_subgroups_may_name_a_backend(tmp_path: Path) -> None:
             probe(str(backend), lambda: dist.get_world_size(dist.new_group([4, 5, 6, 7], backend=backend)))
     """)
     assert results == {"nccl": 4, "gloo": 4, "None": 4}
+
+
+def test_destroying_a_subgroup_keeps_the_default_group(tmp_path: Path) -> None:
+    results = _simulate(tmp_path, """
+        group = dist.new_group([4, 5, 6, 7], backend="gloo")
+        dist.destroy_process_group(group)
+        results["world"] = [dist.is_initialized(), dist.get_backend(), dist.get_rank(), dist.get_world_size()]
+        dist.destroy_process_group(dist.group.WORLD)
+        results["initialized_after_destroy"] = dist.is_initialized()
+        dist.init_process_group("gloo", world_size=1, rank=0)
+        results["new_world"] = [dist.get_backend(), dist.get_world_size()]
+        dist.destroy_process_group()
+    """)
+    assert results == {"world": [True, "nccl", 5, 8], "initialized_after_destroy": False, "new_world": ["gloo", 1]}
 
 
 def test_simulated_uneven_exchanges_keep_their_shapes(tmp_path: Path) -> None:

@@ -61,16 +61,13 @@ def _wrap_multi_tensor_op(orig_fn: Any, torch_mod: Any) -> Any:
     @functools.wraps(orig_fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         tensors = []
-        for a in args:
+        for a in (*args, *kwargs.values()):
             if isinstance(a, torch_mod.Tensor):
                 tensors.append(a)
             elif isinstance(a, (list, tuple)):
                 for item in a:
                     if isinstance(item, torch_mod.Tensor):
                         tensors.append(item)
-        for v in kwargs.values():
-            if isinstance(v, torch_mod.Tensor):
-                tensors.append(v)
         if len(tensors) >= 2:
             _check_same_device(*tensors)
         return orig_fn(*args, **kwargs)

@@ -17,11 +17,18 @@ def _is_macos() -> bool:
     return sys.platform == "darwin"
 
 
-_PRELOAD_LIBS: tuple[str, ...] = (
+_PRELOAD_LIBS_CUDA12: tuple[str, ...] = (
     ("libcublas.dylib", "libcudart.dylib", "libcuda.dylib", "libnvidia-ml.dylib", "libnccl.dylib")
     if _is_macos()
     else ("libcublas.so.12", "libcudart.so.12", "libcuda.so.1", "libnvidia-ml.so.1", "libnccl.so.2")
 )
+_PRELOAD_LIBS_CUDA13: tuple[str, ...] = (
+    ("libcublas.dylib", "libcudart.dylib", "libcuda.dylib", "libnvidia-ml.dylib", "libnccl.dylib")
+    if _is_macos()
+    else ("libcublas.so.13", "libcudart.so.13", "libcuda.so.1", "libnvidia-ml.so.1", "libnccl.so.2")
+)
+_PRELOAD_LIBS: tuple[str, ...] = _PRELOAD_LIBS_CUDA12
+_VALID_CUDA_ABIS = frozenset({"auto", "12", "13"})
 
 _LIBRARY_PATH_VAR = "DYLD_LIBRARY_PATH" if _is_macos() else "LD_LIBRARY_PATH"
 _PRELOAD_VAR = "DYLD_INSERT_LIBRARIES" if _is_macos() else "LD_PRELOAD"
@@ -114,6 +121,7 @@ class _FakeGpuRuntimeConfig:
     device_count: int | None = None
     devices: str | Sequence[str] | None = None
     platform: str | None = None
+    cuda_abi: str | None = None
 
 
 def init(
@@ -131,6 +139,7 @@ def init(
     device_count: int | None = None,
     devices: str | Sequence[str] | None = None,
     platform: str | None = None,
+    cuda_abi: str | None = None,
     update_env: bool = True,
     force: bool = False,
 ) -> InitResult:
@@ -163,6 +172,7 @@ def init(
             device_count=device_count,
             devices=devices,
             platform=platform,
+            cuda_abi=cuda_abi,
         )
         if update_env:
             _apply_env_inplace(resolved_dir, config)
@@ -174,7 +184,15 @@ def init(
             dlopen_mode |= os.RTLD_NOW
 
         handles: dict[str, ctypes.CDLL] = {}
-        for lib in _preload_libs_for_mode(os.environ.get("FAKEGPU_MODE")):
+        resolved_abi = resolve_cuda_abi(
+            os.environ.get("FAKEGPU_CUDA_ABI"),
+            lib_dir=resolved_dir,
+        )
+        for lib in _preload_libs_for_mode(
+            os.environ.get("FAKEGPU_MODE"),
+            environ=os.environ,
+            cuda_abi=resolved_abi,
+        ):
             path = _library_file(resolved_dir, lib)
             if not path.exists():
                 raise FileNotFoundError(f"Missing required FakeGPU library: {path}")
@@ -202,7 +220,9 @@ def env(
     device_count: int | None = None,
     devices: str | Sequence[str] | None = None,
     platform: str | None = None,
+    cuda_abi: str | None = None,
     base_env: Mapping[str, str] | None = None,
+    executable: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     """
     Build an environment dict that enables FakeGPU.
@@ -225,8 +245,15 @@ def env(
         device_count=device_count,
         devices=devices,
         platform=platform,
+        cuda_abi=cuda_abi,
     )
-    return _build_env(config, build_dir=build_dir, lib_dir=lib_dir, base_env=base_env)
+    return _build_env(
+        config,
+        build_dir=build_dir,
+        lib_dir=lib_dir,
+        base_env=base_env,
+        executable=executable,
+    )
 
 
 def _build_env(
@@ -235,11 +262,12 @@ def _build_env(
     build_dir: str | os.PathLike[str] | None = None,
     lib_dir: str | os.PathLike[str] | None = None,
     base_env: Mapping[str, str] | None = None,
+    executable: str | os.PathLike[str] | None = None,
 ) -> dict[str, str]:
     resolved_dir = library_dir(build_dir=build_dir, lib_dir=lib_dir)
     env_map = dict(os.environ) if base_env is None else dict(base_env)
     _apply_config_env(env_map, config)
-    _apply_env(env_map, resolved_dir)
+    _apply_env(env_map, resolved_dir, executable=executable)
     return env_map
 
 
@@ -259,6 +287,7 @@ def run(
     device_count: int | None = None,
     devices: str | Sequence[str] | None = None,
     platform: str | None = None,
+    cuda_abi: str | None = None,
     check: bool = True,
     **kwargs,
 ) -> subprocess.CompletedProcess[str]:
@@ -279,12 +308,18 @@ def run(
         device_count=device_count,
         devices=devices,
         platform=platform,
+        cuda_abi=cuda_abi,
     )
     completed = subprocess.run(
         list(cmd),
         check=check,
         text=True,
-        env=_build_env(config, build_dir=build_dir, lib_dir=lib_dir),
+        env=_build_env(
+            config,
+            build_dir=build_dir,
+            lib_dir=lib_dir,
+            executable=cmd[0] if cmd else None,
+        ),
         **kwargs,
     )
     return completed
@@ -300,6 +335,8 @@ def _missing_libs(path: Path) -> list[str]:
 _UNVERSIONED_LIB_NAMES = {
     "libcublas.so.12": "libcublas.so",
     "libcudart.so.12": "libcudart.so",
+    "libcublas.so.13": "libcublas.so",
+    "libcudart.so.13": "libcudart.so",
     "libcuda.so.1": "libcuda.so",
     "libnvidia-ml.so.1": "libnvidia-ml.so",
     "libnccl.so.2": "libnccl.so",
@@ -309,6 +346,114 @@ _UNVERSIONED_LIB_NAMES = {
     "libnvidia-ml.dylib": "libnvidia-ml.1.dylib",
     "libnccl.dylib": "libnccl.2.dylib",
 }
+
+
+def detect_cuda_abi(
+    executable: str | os.PathLike[str] | None = None,
+) -> str:
+    """Detect whether a Linux binary or Python environment links CUDA 13 or 12."""
+
+    if _is_macos():
+        return "12"
+    if executable is not None:
+        resolved = _resolve_executable_path(executable)
+        if resolved:
+            elf_abi = _detect_elf_cuda_abi(Path(resolved))
+            if elf_abi is not None:
+                return elf_abi
+            # If launching a Python interpreter, probe its torch CUDA major version
+            # from site-packages metadata without importing CUDA libraries.
+            if Path(resolved).name.startswith("python"):
+                py_abi = _detect_python_cuda_abi(Path(resolved))
+                if py_abi is not None:
+                    return py_abi
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_ver = getattr(getattr(torch_mod, "version", None), "cuda", None)
+        if isinstance(cuda_ver, str) and cuda_ver.startswith("13."):
+            return "13"
+    return "12"
+
+
+def _detect_elf_cuda_abi(path: Path) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(4)
+            if head != b"\x7fELF":
+                return None
+    except OSError:
+        return None
+    readelf = shutil.which("readelf")
+    if readelf:
+        completed = subprocess.run(
+            [readelf, "-d", str(path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if completed.returncode == 0:
+            if "libcudart.so.13" in completed.stdout or "libcublas.so.13" in completed.stdout:
+                return "13"
+            if "libcudart.so.12" in completed.stdout or "libcublas.so.12" in completed.stdout:
+                return "12"
+            return None
+    try:
+        blob = path.read_bytes()
+    except OSError:
+        return None
+    if b"libcudart.so.13" in blob or b"libcublas.so.13" in blob:
+        return "13"
+    if b"libcudart.so.12" in blob or b"libcublas.so.12" in blob:
+        return "12"
+    return None
+
+
+def _detect_python_cuda_abi(python_exe: Path) -> str | None:
+    prefix = python_exe.parent.parent
+    for pattern in (
+        "lib/python*/site-packages/nvidia/cuda_runtime/lib/libcudart.so.13",
+        "lib/python*/site-packages/nvidia/cu13/lib/libcudart.so.13",
+        "lib/python*/site-packages/nvidia/cublas/lib/libcublas.so.13",
+    ):
+        if any(prefix.glob(pattern)):
+            return "13"
+    for pattern in (
+        "lib/python*/site-packages/nvidia/cuda_runtime/lib/libcudart.so.12",
+        "lib/python*/site-packages/nvidia/cublas/lib/libcublas.so.12",
+    ):
+        if any(prefix.glob(pattern)):
+            return "12"
+    return None
+
+
+def resolve_cuda_abi(
+    requested: str | None = None,
+    *,
+    executable: str | os.PathLike[str] | None = None,
+    lib_dir: Path | None = None,
+) -> str:
+    """Resolve effective CUDA ABI ('12' or '13') for native preloading."""
+
+    if _is_macos():
+        return "12"
+    if requested is None or not str(requested).strip():
+        return "12"
+    norm = str(requested).strip().lower()
+    if norm not in _VALID_CUDA_ABIS:
+        raise ValueError("cuda_abi must be one of: 'auto', '12', '13'")
+    if norm == "auto":
+        detected = detect_cuda_abi(executable)
+        if detected == "13" and lib_dir is not None:
+            if not (lib_dir / "libcudart.so.13").exists():
+                return "12"
+        return detected
+    return norm
+
+
+def _preload_libs_for_abi(cuda_abi: str | None) -> tuple[str, ...]:
+    if not _is_macos() and cuda_abi == "13":
+        return _PRELOAD_LIBS_CUDA13
+    return _PRELOAD_LIBS_CUDA12
 
 
 def _fallback_name(libname: str) -> str:
@@ -334,6 +479,7 @@ def _preload_libs_for_mode(
     mode: str | None,
     *,
     environ: Mapping[str, str] | None = None,
+    cuda_abi: str | None = None,
 ) -> tuple[str, ...]:
     # Mode-specific preloading:
     # - simulate: preload all FakeGPU libs (full stubs)
@@ -343,6 +489,7 @@ def _preload_libs_for_mode(
     # - passthrough: do not interpose any FakeGPU library.  The mode is used as
     #   a real-GPU baseline, so even a forwarding libcuda can change the CUDA
     #   runtime/cuBLAS initialization path.
+    base_libs = _preload_libs_for_abi(cuda_abi)
     mode_norm = (mode or "simulate").strip().lower()
     if mode_norm == "hybrid":
         environment = os.environ if environ is None else environ
@@ -352,10 +499,10 @@ def _preload_libs_for_mode(
             # inventory, so a modeled inventory would filter those IDs twice
             # (or fail UUID lookup). Keep real NVML for masked hybrid runs.
             excluded += ("nvidia-ml",)
-        return tuple(lib for lib in _PRELOAD_LIBS if not any(name in lib for name in excluded))
+        return tuple(lib for lib in base_libs if not any(name in lib for name in excluded))
     if mode_norm == "passthrough":
         return ()
-    return _PRELOAD_LIBS
+    return base_libs
 
 
 def _apply_env_inplace(resolved_dir: Path, config: _FakeGpuRuntimeConfig) -> None:
@@ -420,8 +567,19 @@ def _apply_config_env(env_map: dict[str, str], config: _FakeGpuRuntimeConfig) ->
 
         export_platform(env_map, config.platform)
 
+    if config.cuda_abi is not None:
+        abi = str(config.cuda_abi).strip().lower()
+        if abi not in _VALID_CUDA_ABIS:
+            raise ValueError("cuda_abi must be one of: 'auto', '12', '13'")
+        env_map["FAKEGPU_CUDA_ABI"] = abi
 
-def _apply_env(env_map: dict[str, str], resolved_dir: Path) -> None:
+
+def _apply_env(
+    env_map: dict[str, str],
+    resolved_dir: Path,
+    *,
+    executable: str | os.PathLike[str] | None = None,
+) -> None:
     dir_str = str(resolved_dir)
 
     mode_norm = (env_map.get("FAKEGPU_MODE") or "simulate").strip().lower()
@@ -440,9 +598,18 @@ def _apply_env(env_map: dict[str, str], resolved_dir: Path) -> None:
         else:
             env_map.pop(_LIBRARY_PATH_VAR, None)
 
+    resolved_abi = resolve_cuda_abi(
+        env_map.get("FAKEGPU_CUDA_ABI"),
+        executable=executable,
+        lib_dir=resolved_dir,
+    )
     preload_paths = [
         str(_library_file(resolved_dir, name))
-        for name in _preload_libs_for_mode(env_map.get("FAKEGPU_MODE"), environ=env_map)
+        for name in _preload_libs_for_mode(
+            env_map.get("FAKEGPU_MODE"),
+            environ=env_map,
+            cuda_abi=resolved_abi,
+        )
     ]
     existing_preload = env_map.get(_PRELOAD_VAR, "")
     previous_paths = (
@@ -450,9 +617,10 @@ def _apply_env(env_map: dict[str, str], resolved_dir: Path) -> None:
         if _is_macos()
         else re.split(r"[:\s]+", existing_preload)
     )
+    all_fakegpu_libs = (*_PRELOAD_LIBS_CUDA12, *_PRELOAD_LIBS_CUDA13)
     fakegpu_paths = {
         str(resolved_dir / name)
-        for lib in _PRELOAD_LIBS
+        for lib in all_fakegpu_libs
         for name in (lib, _fallback_name(lib))
     }
     retained_paths = [path for path in previous_paths if path and path not in fakegpu_paths]

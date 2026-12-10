@@ -26,6 +26,8 @@ from ._diffusion_pipeline import (
     PROFILE_SCHEMA_VERSION,
     _CHECKPOINT_VARIANTS,
     _runtime_checkpoint_bytes,
+    inspect_diffusion_controlnet,
+    inspect_diffusion_lora,
     inspect_diffusion_pipeline,
     load_diffusion_profiles,
 )
@@ -118,6 +120,14 @@ def estimate_diffusion_generation(
     runtime_overhead_bytes: int = 0,
     target_profile: str | None = None,
     profiles_path: str | Path | None = None,
+    lora_dir: str | Path | Sequence[str | Path] | None = None,
+    lora_bytes: int = 0,
+    controlnet_dir: str | Path | Sequence[str | Path] | None = None,
+    controlnet_bytes: int = 0,
+    num_frames: int = 1,
+    temporal_compression_ratio: int = 4,
+    simulate_allocator: bool = False,
+    alloc_conf: str | None = None,
 ) -> dict[str, Any]:
     """Estimate phase-aware memory for a reference diffusion pipeline.
 
@@ -196,6 +206,18 @@ def estimate_diffusion_generation(
         runtime_overhead_bytes,
         "runtime_overhead_bytes",
     )
+    explicit_lora_bytes = _nonnegative_integer(lora_bytes, "lora_bytes")
+    explicit_controlnet_bytes = _nonnegative_integer(
+        controlnet_bytes, "controlnet_bytes"
+    )
+    video_frames = _positive_integer(num_frames, "num_frames")
+    temporal_compression = _positive_integer(
+        temporal_compression_ratio, "temporal_compression_ratio"
+    )
+    if not isinstance(simulate_allocator, bool):
+        raise DiffusionEstimateError("simulate_allocator must be a boolean")
+    if alloc_conf is not None and not isinstance(alloc_conf, str):
+        raise DiffusionEstimateError("alloc_conf must be a string")
 
     latent = profile["latent"]
     latent_scale = latent["scale_factor"]
@@ -275,6 +297,48 @@ def estimate_diffusion_generation(
         for name in component_parameter_counts
     }
     total_weight_bytes = sum(component_weight_bytes.values())
+
+    lora_dirs = _normalize_path_list(lora_dir)
+    controlnet_dirs = _normalize_path_list(controlnet_dir)
+    lora_entries = [
+        inspect_diffusion_lora(path, runtime_float_bytes=element_bytes)
+        for path in lora_dirs
+    ]
+    controlnet_entries = [
+        inspect_diffusion_controlnet(path, runtime_float_bytes=element_bytes)
+        for path in controlnet_dirs
+    ]
+    total_lora_bytes = (
+        sum(int(item["runtime_bytes"]) for item in lora_entries)
+        + explicit_lora_bytes
+    )
+    total_controlnet_bytes = (
+        sum(int(item["runtime_bytes"]) for item in controlnet_entries)
+        + explicit_controlnet_bytes
+    )
+    has_lora = total_lora_bytes > 0 or bool(lora_entries)
+    has_controlnet = total_controlnet_bytes > 0 or bool(controlnet_entries)
+    if has_lora:
+        component_weight_bytes["lora"] = total_lora_bytes
+        total_weight_bytes += total_lora_bytes
+        if lora_entries:
+            component_parameter_counts["lora"] = sum(
+                int(item["parameter_count"]) for item in lora_entries
+            )
+            component_checkpoint_bytes["lora"] = sum(
+                int(item["checkpoint_bytes"]) for item in lora_entries
+            )
+    if has_controlnet:
+        component_weight_bytes["controlnet"] = total_controlnet_bytes
+        total_weight_bytes += total_controlnet_bytes
+        if controlnet_entries:
+            component_parameter_counts["controlnet"] = sum(
+                int(item["parameter_count"]) for item in controlnet_entries
+            )
+            component_checkpoint_bytes["controlnet"] = sum(
+                int(item["checkpoint_bytes"]) for item in controlnet_entries
+            )
+
     vae_precision = _vae_decode_precision(
         profile,
         dtype=selected_dtype,
@@ -283,8 +347,17 @@ def estimate_diffusion_generation(
     )
     vae_element_bytes = SUPPORTED_DTYPES[vae_precision["decoder_up_blocks_dtype"]]
 
+    is_video = video_frames > 1
+    latent_frames = (
+        math.ceil(video_frames / temporal_compression) if is_video else 1
+    )
     latent_bytes = (
-        image_batch * latent_channels * latent_height * latent_width * element_bytes
+        image_batch
+        * latent_channels
+        * latent_frames
+        * latent_height
+        * latent_width
+        * element_bytes
     )
     denoiser_latent_bytes = latent_bytes * (2 if classifier_free_guidance else 1)
     conditioning_output_bytes = (
@@ -298,42 +371,104 @@ def estimate_diffusion_generation(
         width=int(conditioning.get("encoder_width", conditioning["width"])),
         element_bytes=element_bytes,
     )
-    denoiser_activation = _denoiser_activation(
-        profile=denoiser_profile,
-        latent_height=latent_height,
-        latent_width=latent_width,
-        batch_size=denoiser_batch,
-        text_tokens=denoiser_tokens,
-        element_bytes=element_bytes,
-        attention_backend=attention_backend,
-        attention_slicing=attention_slicing,
-    )
-    vae_activation = _vae_decode_activation(
-        profile=profile["vae"],
-        height=image_height,
-        width=image_width,
-        batch_size=image_batch,
-        latent_scale=latent_scale,
-        element_bytes=vae_element_bytes,
-        slicing=vae_slicing,
-        tiling=vae_tiling,
-        tile_size=tile_size,
-    )
-    output_image_bytes = image_batch * image_height * image_width * 3 * vae_element_bytes
-    vae_output_components = (
-        vae_activation["output_buffers"]["peak_components"]
-        if vae_slicing or vae_tiling
-        else {
-            "decoded_image": output_image_bytes,
-            "retained_features": vae_activation["retained_feature_bytes"],
-            "working_tensors": vae_activation["working_tensor_bytes"],
-        }
-    )
+    if is_video:
+        denoiser_activation = _video_denoiser_activation(
+            profile=denoiser_profile,
+            latent_frames=latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            batch_size=denoiser_batch,
+            text_tokens=denoiser_tokens,
+            element_bytes=element_bytes,
+            attention_backend=attention_backend,
+            attention_slicing=attention_slicing,
+        )
+        vae_activation, vae_output_components = _video_vae_decode_activation(
+            profile=profile["vae"],
+            num_frames=video_frames,
+            temporal_compression_ratio=temporal_compression,
+            height=image_height,
+            width=image_width,
+            batch_size=image_batch,
+            latent_scale=latent_scale,
+            element_bytes=vae_element_bytes,
+            slicing=vae_slicing,
+            tiling=vae_tiling,
+            tile_size=tile_size,
+        )
+    else:
+        denoiser_activation = _denoiser_activation(
+            profile=denoiser_profile,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            batch_size=denoiser_batch,
+            text_tokens=denoiser_tokens,
+            element_bytes=element_bytes,
+            attention_backend=attention_backend,
+            attention_slicing=attention_slicing,
+        )
+        vae_activation = _vae_decode_activation(
+            profile=profile["vae"],
+            height=image_height,
+            width=image_width,
+            batch_size=image_batch,
+            latent_scale=latent_scale,
+            element_bytes=vae_element_bytes,
+            slicing=vae_slicing,
+            tiling=vae_tiling,
+            tile_size=tile_size,
+        )
+        output_image_bytes = (
+            image_batch * image_height * image_width * 3 * vae_element_bytes
+        )
+        vae_output_components = (
+            vae_activation["output_buffers"]["peak_components"]
+            if vae_slicing or vae_tiling
+            else {
+                "decoded_image": output_image_bytes,
+                "retained_features": vae_activation["retained_feature_bytes"],
+                "working_tensors": vae_activation["working_tensor_bytes"],
+            }
+        )
     vae_latent_bytes = (
-        image_batch * latent_channels * latent_height * latent_width
+        image_batch
+        * latent_channels
+        * latent_frames
+        * latent_height
+        * latent_width
         * SUPPORTED_DTYPES[vae_precision["decode_input_dtype"]]
     )
     scheduler_bytes = 3 * denoiser_latent_bytes
+
+    lora_activation_bytes = (
+        max(
+            denoiser_latent_bytes,
+            math.ceil(denoiser_activation["working_tensor_bytes"] * 0.05),
+        )
+        if has_lora
+        else 0
+    )
+    if has_controlnet:
+        cn_count = max(len(controlnet_entries), 1)
+        cn_input_bytes = (
+            denoiser_batch
+            * 3
+            * latent_frames
+            * image_height
+            * image_width
+            * element_bytes
+        )
+        cn_residual_bytes = math.ceil(
+            denoiser_activation["retained_residual_bytes"] * 0.5
+        )
+        cn_working_bytes = math.ceil(
+            denoiser_activation["working_tensor_bytes"] * 0.5
+        )
+        controlnet_activation_bytes = cn_count * (
+            cn_input_bytes + cn_residual_bytes + cn_working_bytes
+        )
+    else:
+        controlnet_activation_bytes = 0
 
     resident_weights = {
         phase: (
@@ -347,9 +482,28 @@ def estimate_diffusion_generation(
             ("vae_decode", "vae"),
         )
     }
+    if offload == "model":
+        if has_lora:
+            resident_weights["denoise"] += total_lora_bytes
+        if has_controlnet:
+            resident_weights["denoise"] += total_controlnet_bytes
     resident_weights["vae_decode"] += (
         vae_precision["decode_weight_bytes"] - component_weight_bytes["vae"]
     )
+    denoise_components: dict[str, int] = {
+        "resident_weights": resident_weights["denoise"],
+        "latents": denoiser_latent_bytes,
+        "conditioning": conditioning_output_bytes,
+        "retained_residuals": denoiser_activation["retained_residual_bytes"],
+        "working_tensors": denoiser_activation["working_tensor_bytes"],
+        "attention_workspace": denoiser_activation["attention_workspace_bytes"],
+        "scheduler_buffers": scheduler_bytes,
+        "runtime_overhead": overhead_bytes,
+    }
+    if has_lora:
+        denoise_components["lora_activations"] = lora_activation_bytes
+    if has_controlnet:
+        denoise_components["controlnet_activations"] = controlnet_activation_bytes
     phases = [
         _phase(
             "text_encode",
@@ -360,19 +514,7 @@ def estimate_diffusion_generation(
                 "runtime_overhead": overhead_bytes,
             },
         ),
-        _phase(
-            "denoise",
-            {
-                "resident_weights": resident_weights["denoise"],
-                "latents": denoiser_latent_bytes,
-                "conditioning": conditioning_output_bytes,
-                "retained_residuals": denoiser_activation["retained_residual_bytes"],
-                "working_tensors": denoiser_activation["working_tensor_bytes"],
-                "attention_workspace": denoiser_activation["attention_workspace_bytes"],
-                "scheduler_buffers": scheduler_bytes,
-                "runtime_overhead": overhead_bytes,
-            },
-        ),
+        _phase("denoise", denoise_components),
         _phase(
             "vae_decode",
             {
@@ -401,8 +543,10 @@ def estimate_diffusion_generation(
             "utilization_percent": (peak_bytes / gpu.memory_bytes * 100),
         }
 
-    latent_pixel_steps = denoiser_batch * latent_height * latent_width * denoising_steps
-    return {
+    latent_pixel_steps = (
+        denoiser_batch * latent_frames * latent_height * latent_width * denoising_steps
+    )
+    report = {
         "schema_version": SCHEMA_VERSION,
         "method": (
             "safetensors_headers_plus_architecture_specific_phase_shape_memory_model"
@@ -566,6 +710,57 @@ def estimate_diffusion_generation(
             "The point estimate has no accuracy percentage until a matching real-GPU observation is compared.",
         ],
     }
+    if has_lora or has_controlnet:
+        report["adapters"] = {
+            "lora": {
+                "enabled": has_lora,
+                "runtime_weight_bytes": total_lora_bytes,
+                "explicit_bytes": explicit_lora_bytes,
+                "activation_overhead_bytes": lora_activation_bytes,
+                "entries": lora_entries,
+            },
+            "controlnet": {
+                "enabled": has_controlnet,
+                "runtime_weight_bytes": total_controlnet_bytes,
+                "explicit_bytes": explicit_controlnet_bytes,
+                "activation_overhead_bytes": controlnet_activation_bytes,
+                "entries": controlnet_entries,
+            },
+        }
+    if is_video:
+        report["inputs"]["num_frames"] = video_frames
+        report["inputs"]["temporal_compression_ratio"] = temporal_compression
+        report["latent"]["frames"] = latent_frames
+        report["video"] = {
+            "num_frames": video_frames,
+            "temporal_compression_ratio": temporal_compression,
+            "latent_frames": latent_frames,
+            "temporal_patch_size": int(denoiser_activation.get("temporal_patch_size", 1)),
+            "token_frames": int(denoiser_activation.get("token_frames", latent_frames)),
+            "spacetime_tokens": int(denoiser_activation.get("spacetime_tokens", 0)),
+            "causal_vae_temporal_slicing": vae_slicing,
+            "causal_vae_spatial_tiling": vae_tiling,
+            "reliability": "Modeled",
+        }
+    if simulate_allocator:
+        from ._allocator_replay import (
+            build_diffusion_lifecycle_events,
+            replay_allocator_events,
+            resolve_replay_capacity_bytes,
+        )
+
+        capacity_bytes, capacity_source = resolve_replay_capacity_bytes(
+            peak_bytes,
+            target_profile=target_profile,
+        )
+        replay_result = replay_allocator_events(
+            build_diffusion_lifecycle_events(report),
+            device_memory_bytes=capacity_bytes,
+            alloc_conf=alloc_conf,
+        )
+        replay_result["capacity_source"] = capacity_source
+        report["allocator_simulation"] = replay_result
+    return report
 
 
 def _scheduler_workload(model_dir, steps):
@@ -695,6 +890,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0,
     )
     parser.add_argument("--target-profile")
+    parser.add_argument(
+        "--lora-dir",
+        action="append",
+        default=None,
+        help="LoRA checkpoint directory or .safetensors file (inspected via headers only); may be repeated.",
+    )
+    parser.add_argument(
+        "--lora-bytes",
+        type=_nonnegative_integer_argument,
+        default=0,
+        help="Explicit additive LoRA runtime weight bytes.",
+    )
+    parser.add_argument(
+        "--controlnet-dir",
+        action="append",
+        default=None,
+        help="ControlNet directory or .safetensors file (inspected via headers only); may be repeated.",
+    )
+    parser.add_argument(
+        "--controlnet-bytes",
+        type=_nonnegative_integer_argument,
+        default=0,
+        help="Explicit additive ControlNet runtime weight bytes.",
+    )
+    parser.add_argument(
+        "--num-frames",
+        type=_positive_argument,
+        default=1,
+        help="Number of video frames for 3D Video DiT pipelines (default: 1 for image generation).",
+    )
+    parser.add_argument(
+        "--temporal-compression-ratio",
+        type=_positive_argument,
+        default=4,
+        help="3D Causal VAE temporal compression ratio when --num-frames > 1 (default: 4).",
+    )
+    parser.add_argument(
+        "--simulate-allocator",
+        action="store_true",
+        help="Replay lifecycle events through the modeled CUDACachingAllocator to estimate reserved memory and fragmentation.",
+    )
+    parser.add_argument(
+        "--alloc-conf",
+        help="PYTORCH_CUDA_ALLOC_CONF settings for allocator replay (e.g. expandable_segments:True).",
+    )
     add_json_path_argument(parser)
     args = parser.parse_args(argv)
     try:
@@ -731,13 +971,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             offload=args.offload,
             runtime_overhead_bytes=args.runtime_overhead_bytes,
             target_profile=args.target_profile,
+            lora_dir=args.lora_dir,
+            lora_bytes=args.lora_bytes,
+            controlnet_dir=args.controlnet_dir,
+            controlnet_bytes=args.controlnet_bytes,
+            num_frames=args.num_frames,
+            temporal_compression_ratio=args.temporal_compression_ratio,
+            simulate_allocator=args.simulate_allocator,
+            alloc_conf=args.alloc_conf,
         )
         if args.json_path:
             emit_json_report(args.json_path, report, "Diffusion estimate")
         else:
             _print_report(report)
         return 0
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         usage_error(parser, exc)
 
 
@@ -796,10 +1044,259 @@ def _print_report(report: Mapping[str, Any]) -> None:
             f"  target: {fit['target_profile']} "
             f"({'fits' if fit['fits'] else 'does not fit'})"
         )
+    if report.get("video") is not None:
+        vid = report["video"]
+        print(
+            f"  video: {vid['num_frames']} frames "
+            f"(latent_frames={vid['latent_frames']}, "
+            f"spacetime_tokens={vid['spacetime_tokens']})"
+        )
+    if report.get("allocator_simulation") is not None:
+        sim = report["allocator_simulation"]
+        print(
+            "  allocator replay: "
+            f"allocated {_format_bytes(sim['allocated_peak_bytes'])}, "
+            f"simulated reserved {_format_bytes(sim['simulated_reserved_peak_bytes'])} "
+            f"(+{_format_bytes(sim['fragmentation_overhead_bytes'])}, "
+            f"{sim['reliability']})"
+        )
     print(
         "  scope: analytical component and tensor-shape model; "
         "not a real-GPU measurement"
     )
+
+
+def _normalize_path_list(
+    value: str | Path | Sequence[str | Path] | None,
+) -> list[str | Path]:
+    if value is None:
+        return []
+    if isinstance(value, (str, Path)):
+        return [value]
+    return list(value)
+
+
+def _video_denoiser_activation(
+    *,
+    profile: Mapping[str, Any],
+    latent_frames: int,
+    latent_height: int,
+    latent_width: int,
+    batch_size: int,
+    text_tokens: int,
+    element_bytes: int,
+    attention_backend: str,
+    attention_slicing: bool,
+) -> dict[str, Any]:
+    """3D Video DiT / temporal denoiser activation scaling for num_frames > 1."""
+
+    if profile["architecture"] == "transformer":
+        patch_size = int(profile["patch_size"])
+        temporal_patch_size = int(profile.get("temporal_patch_size", 1) or 1)
+        packing_factor = int(profile["packing_factor"])
+        token_stride = patch_size * packing_factor
+        token_frames = math.ceil(latent_frames / temporal_patch_size)
+        token_height = math.ceil(latent_height / token_stride)
+        token_width = math.ceil(latent_width / token_stride)
+        spatial_tokens = token_height * token_width
+        spacetime_tokens = token_frames * spatial_tokens
+        heads = int(profile["attention_heads"])
+        head_dim = int(profile["attention_head_dim"])
+        hidden_width = heads * head_dim
+        video_state_bytes = (
+            batch_size * spacetime_tokens * hidden_width * element_bytes
+        )
+        attention_pattern = profile["attention_pattern"]
+        projected_text_bytes = (
+            batch_size * text_tokens * hidden_width * element_bytes
+            if attention_pattern in {"cross", "joint"}
+            else 0
+        )
+        retained_residual_bytes = 2 * video_state_bytes + (
+            projected_text_bytes if attention_pattern == "joint" else 0
+        )
+        if attention_pattern == "joint":
+            qkv_bytes = 3 * (video_state_bytes + projected_text_bytes)
+        elif attention_pattern == "cross":
+            qkv_bytes = 3 * video_state_bytes + 2 * projected_text_bytes
+        else:
+            qkv_bytes = 3 * video_state_bytes
+        mlp_ratio = float(profile.get("mlp_ratio", 4.0))
+        mlp_bytes = math.ceil(video_state_bytes * mlp_ratio)
+        if attention_pattern == "joint":
+            mlp_bytes += math.ceil(projected_text_bytes * mlp_ratio)
+        working_tensor_bytes = max(qkv_bytes, mlp_bytes)
+        rope_3d_bytes = 2 * spacetime_tokens * head_dim * 4
+        if attention_backend == "eager":
+            if attention_pattern == "joint":
+                sequence = spacetime_tokens + text_tokens
+                attention_workspace_bytes = (
+                    batch_size * heads * sequence * sequence * element_bytes
+                    + rope_3d_bytes
+                )
+            else:
+                attention_workspace_bytes = (
+                    batch_size
+                    * heads
+                    * spacetime_tokens
+                    * spacetime_tokens
+                    * element_bytes
+                    + rope_3d_bytes
+                )
+                if attention_pattern == "cross":
+                    attention_workspace_bytes += (
+                        batch_size
+                        * heads
+                        * spacetime_tokens
+                        * text_tokens
+                        * element_bytes
+                    )
+        else:
+            attention_workspace_bytes = (
+                2 * video_state_bytes + projected_text_bytes + rope_3d_bytes
+            )
+        return {
+            "architecture": "transformer_3d",
+            "model_class": profile.get("model_class"),
+            "attention_pattern": attention_pattern,
+            "patch_size": patch_size,
+            "temporal_patch_size": temporal_patch_size,
+            "packing_factor": packing_factor,
+            "token_stride": token_stride,
+            "latent_frames": latent_frames,
+            "token_frames": token_frames,
+            "token_height": token_height,
+            "token_width": token_width,
+            "image_tokens": spatial_tokens,
+            "spacetime_tokens": spacetime_tokens,
+            "text_tokens": text_tokens,
+            "hidden_width": hidden_width,
+            "attention_heads": heads,
+            "attention_head_dim": head_dim,
+            "num_layers": int(profile["num_layers"]),
+            "num_single_layers": int(profile.get("num_single_layers", 0)),
+            "video_state_bytes": video_state_bytes,
+            "projected_text_bytes": projected_text_bytes,
+            "rope_3d_bytes": rope_3d_bytes,
+            "retained_residual_bytes": retained_residual_bytes,
+            "working_tensor_bytes": working_tensor_bytes,
+            "attention_workspace_bytes": attention_workspace_bytes,
+            "peak_bytes": (
+                retained_residual_bytes
+                + working_tensor_bytes
+                + attention_workspace_bytes
+            ),
+            "attention_backend": attention_backend,
+            "attention_slicing": attention_slicing,
+            "attention_slicing_applied": False,
+            "formula": (
+                "3D Video DiT spacetime patch-token state (T*H*W) + maximum QKV/MLP "
+                "working set + 3D spacetime attention workspace and 3D RoPE buffers"
+            ),
+        }
+
+    # 3D temporal UNet fallback: scale spatial features by latent_frames and add
+    # temporal self-attention workspace across latent_frames.
+    base = _denoiser_activation(
+        profile=profile,
+        latent_height=latent_height,
+        latent_width=latent_width,
+        batch_size=batch_size,
+        text_tokens=text_tokens,
+        element_bytes=element_bytes,
+        attention_backend=attention_backend,
+        attention_slicing=attention_slicing,
+    )
+    retained = int(base["retained_residual_bytes"]) * latent_frames
+    working = int(base["working_tensor_bytes"]) * latent_frames
+    max_heads = max((int(h) for h in profile.get("attention_heads", [1])), default=1)
+    temporal_attn = (
+        batch_size
+        * max(1, max_heads)
+        * (latent_height * latent_width)
+        * latent_frames
+        * latent_frames
+        * element_bytes
+        if attention_backend == "eager"
+        else int(base["attention_workspace_bytes"]) * latent_frames
+    )
+    attn = max(int(base["attention_workspace_bytes"]) * latent_frames, temporal_attn)
+    return {
+        **base,
+        "latent_frames": latent_frames,
+        "temporal_patch_size": 1,
+        "token_frames": latent_frames,
+        "spacetime_tokens": latent_frames * latent_height * latent_width,
+        "retained_residual_bytes": retained,
+        "working_tensor_bytes": working,
+        "attention_workspace_bytes": attn,
+        "peak_bytes": retained + working + attn,
+    }
+
+
+def _video_vae_decode_activation(
+    *,
+    profile: Mapping[str, Any],
+    num_frames: int,
+    temporal_compression_ratio: int,
+    height: int,
+    width: int,
+    batch_size: int,
+    latent_scale: int,
+    element_bytes: int,
+    slicing: bool,
+    tiling: bool,
+    tile_size: int,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """3D Causal VAE decode activation with optional temporal slicing & spatial tiling."""
+
+    base = _vae_decode_activation(
+        profile=profile,
+        height=height,
+        width=width,
+        batch_size=batch_size,
+        latent_scale=latent_scale,
+        element_bytes=element_bytes,
+        slicing=slicing,
+        tiling=tiling,
+        tile_size=tile_size,
+    )
+    processed_frames = (
+        min(num_frames, temporal_compression_ratio) if slicing else num_frames
+    )
+    causal_cache_bytes = (
+        int(base["working_tensor_bytes"])
+        if slicing and num_frames > processed_frames
+        else 0
+    )
+    retained_features = (
+        int(base["retained_feature_bytes"]) * processed_frames + causal_cache_bytes
+    )
+    working_tensors = int(base["working_tensor_bytes"]) * processed_frames
+    output_video_bytes = (
+        batch_size * num_frames * height * width * 3 * element_bytes
+    )
+    result = {
+        **base,
+        "num_frames": num_frames,
+        "temporal_compression_ratio": temporal_compression_ratio,
+        "processed_frames": processed_frames,
+        "causal_temporal_cache_bytes": causal_cache_bytes,
+        "retained_feature_bytes": retained_features,
+        "working_tensor_bytes": working_tensors,
+        "peak_bytes": retained_features + working_tensors,
+        "formula": (
+            "3D Causal VAE decoder feature volume across processed temporal frames "
+            "(bounded by temporal_compression_ratio under vae_slicing and tile_size "
+            "under vae_tiling) + causal temporal convolution cache"
+        ),
+    }
+    output_components = {
+        "decoded_image": output_video_bytes,
+        "retained_features": retained_features,
+        "working_tensors": working_tensors,
+    }
+    return result, output_components
 
 
 __all__ = [

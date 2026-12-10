@@ -1,6 +1,8 @@
+#include "cudart_abi.hpp"
 #include "cudart_defs.hpp"
 #include "cuda_driver_defs.hpp"
 #include "driver_model.hpp"
+#include "graph_engine.hpp"
 #include "kernel_executor.hpp"
 #include "../core/global_state.hpp"
 #include "../core/logging.hpp"
@@ -18,6 +20,8 @@
 // Thread-local error tracking. Assigning stores the status of the current call;
 // only errors overwrite the value cudaGetLastError/cudaPeekAtLastError report
 // (CUDA C++ Programming Guide 12.4, section 3.2.12 "Error Checking").
+static cudaError_t convertDriverError(CUresult result);
+
 namespace {
 struct LastError {
     cudaError_t result = cudaSuccess;
@@ -33,6 +37,8 @@ struct LastError {
 }  // namespace
 
 static thread_local LastError last_error;
+
+static cudaError_t convertDriverError(CUresult result);
 
 namespace {
 
@@ -88,45 +94,74 @@ struct CaptureState {
     unsigned long long id = 0;
 };
 
-std::mutex g_capture_mutex;
-std::unordered_map<cudaStream_t, CaptureState> g_capture_states;
-std::atomic<unsigned long long> g_next_capture_id{1};
-
 CaptureState lookupCaptureState(cudaStream_t stream) {
-    std::lock_guard<std::mutex> lock(g_capture_mutex);
-    auto it = g_capture_states.find(stream);
-    if (it == g_capture_states.end()) {
-        return {};
-    }
-    return it->second;
-}
-
-bool beginCapture(cudaStream_t stream) {
-    std::lock_guard<std::mutex> lock(g_capture_mutex);
-    CaptureState& state = g_capture_states[stream];
-    if (state.active) {
-        return false;
-    }
-    state.active = true;
-    state.id = g_next_capture_id.fetch_add(1);
-    return true;
-}
-
-bool endCapture(cudaStream_t stream, unsigned long long& capture_id) {
-    std::lock_guard<std::mutex> lock(g_capture_mutex);
-    auto it = g_capture_states.find(stream);
-    if (it == g_capture_states.end() || !it->second.active) {
-        return false;
-    }
-    capture_id = it->second.id;
-    it->second.active = false;
-    it->second.id = 0;
-    return true;
+    const auto info = fake_gpu::cuda::graph::stream_capture_info(stream);
+    return {info.active, info.id};
 }
 
 void clearCaptureState(cudaStream_t stream) {
-    std::lock_guard<std::mutex> lock(g_capture_mutex);
-    g_capture_states.erase(stream);
+    fake_gpu::cuda::graph::stream_clear_capture(stream);
+}
+
+cudaError_t launchRegisteredKernel(
+    const void *func,
+    dim3 gridDim,
+    dim3 blockDim,
+    void **args,
+    size_t sharedMem,
+    cudaStream_t stream) {
+    auto& registry = runtimeRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.functions.find(func);
+    if (found == registry.functions.end()) return last_error = cudaErrorInvalidDeviceFunction;
+    const auto& entry = found->second;
+    const auto& loaded = currentModule(*entry.owner);
+    if (loaded.status != CUDA_SUCCESS) return last_error = ::convertDriverError(loaded.status);
+    CUfunction function = nullptr;
+    const CUresult resolved = cuModuleGetFunction(&function, loaded.module, entry.name.c_str());
+    if (resolved != CUDA_SUCCESS) return last_error = ::convertDriverError(resolved);
+    if (sharedMem > std::numeric_limits<unsigned>::max()) return last_error = cudaErrorInvalidValue;
+    last_error = ::convertDriverError(cuLaunchKernel(
+        function, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z,
+        static_cast<unsigned>(sharedMem), stream, args, nullptr));
+    return last_error;
+}
+
+bool lookupRegisteredKernelParamSizes(const void *func, std::vector<std::size_t>& sizes) {
+    auto& registry = runtimeRegistry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.functions.find(func);
+    if (found == registry.functions.end()) return false;
+    const auto& entry = found->second;
+    const auto& loaded = currentModule(*entry.owner);
+    if (loaded.status != CUDA_SUCCESS) return false;
+    CUfunction function = nullptr;
+    if (cuModuleGetFunction(&function, loaded.module, entry.name.c_str()) != CUDA_SUCCESS) {
+        return false;
+    }
+    return fake_gpu::kernel::function_param_sizes(function, sizes);
+}
+
+fake_gpu::cuda::graph::LaunchCallbacks graphCallbacks() {
+    fake_gpu::cuda::graph::LaunchCallbacks cb;
+    cb.launch_kernel = launchRegisteredKernel;
+    cb.kernel_param_sizes = lookupRegisteredKernelParamSizes;
+    cb.memcpy_1d = [](void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+        return cudaMemcpy(dst, src, count, kind);
+    };
+    cb.memcpy_3d = [](const cudaMemcpy3DParms* parms) {
+        return cudaMemcpy3D(parms);
+    };
+    cb.memset_1d = [](void* dst, int value, size_t count) {
+        return cudaMemset(dst, value, count);
+    };
+    cb.event_record = [](cudaEvent_t event, cudaStream_t stream) {
+        return cudaEventRecord(event, stream);
+    };
+    cb.stream_wait_event = [](cudaStream_t stream, cudaEvent_t event, unsigned int flags) {
+        return cudaStreamWaitEvent(stream, event, flags);
+    };
+    return cb;
 }
 
 }  // namespace
@@ -762,6 +797,9 @@ cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t count, cudaMemcpy
     if (!validateStreamArgument(stream)) {
         return last_error;
     }
+    if (fake_gpu::cuda::graph::stream_is_capturing(stream)) {
+        return setLastError(fake_gpu::cuda::graph::capture_memcpy_1d(stream, dst, src, count, kind));
+    }
 
     // Simplified: execute synchronously after validating the stream handle.
     if (copyByKind(dst, src, count, kind) && last_error == cudaSuccess) {
@@ -802,6 +840,9 @@ cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
 cudaError_t cudaMemsetAsync(void *devPtr, int value, size_t count, cudaStream_t stream) {
     if (!validateStreamArgument(stream)) {
         return last_error;
+    }
+    if (fake_gpu::cuda::graph::stream_is_capturing(stream)) {
+        return setLastError(fake_gpu::cuda::graph::capture_memset_1d(stream, devPtr, value, count));
     }
 
     last_error = convertDriverError(cuMemsetD8((CUdeviceptr)devPtr, static_cast<unsigned char>(value), count));
@@ -931,9 +972,9 @@ const char* cudaGetErrorName(cudaError_t error) {
 cudaError_t cudaRuntimeGetVersion(int *runtimeVersion) {
     if (!runtimeVersion) return setLastError(cudaErrorInvalidValue);
 
-    *runtimeVersion = 12000;  // CUDA 12.0
+    *runtimeVersion = FAKEGPU_CUDA_RUNTIME_VERSION;
     last_error = cudaSuccess;
-    FGPU_LOG("[FakeCUDART] cudaRuntimeGetVersion returning 12000\n");
+    FGPU_LOG("[FakeCUDART] cudaRuntimeGetVersion returning %d\n", *runtimeVersion);
     return last_error;
 }
 
@@ -955,22 +996,11 @@ cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 blockDim,
     if (!validateStreamArgument(stream)) {
         return last_error;
     }
-    if (lookupCaptureState(stream).active) return rejectKernelApi("cudaLaunchKernel.capture");
-    auto& registry = runtimeRegistry();
-    std::lock_guard<std::mutex> lock(registry.mutex);
-    const auto found = registry.functions.find(func);
-    if (found == registry.functions.end()) return last_error = cudaErrorInvalidDeviceFunction;
-    const auto& entry = found->second;
-    const auto& loaded = currentModule(*entry.owner);
-    if (loaded.status != CUDA_SUCCESS) return last_error = convertDriverError(loaded.status);
-    CUfunction function = nullptr;
-    const CUresult resolved = cuModuleGetFunction(&function, loaded.module, entry.name.c_str());
-    if (resolved != CUDA_SUCCESS) return last_error = convertDriverError(resolved);
-    if (sharedMem > std::numeric_limits<unsigned>::max()) return last_error = cudaErrorInvalidValue;
-    last_error = convertDriverError(cuLaunchKernel(
-        function, gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z,
-        static_cast<unsigned>(sharedMem), stream, args, nullptr));
-    return last_error;
+    if (fake_gpu::cuda::graph::stream_is_capturing(stream)) {
+        return setLastError(fake_gpu::cuda::graph::capture_kernel(
+            stream, func, gridDim, blockDim, args, sharedMem, graphCallbacks()));
+    }
+    return launchRegisteredKernel(func, gridDim, blockDim, args, sharedMem, stream);
 }
 
 // cuda_runtime_api.h: the driver function behind a registered kernel stub;
@@ -1031,6 +1061,9 @@ cudaError_t cudaLaunchKernelExC(const void *config, const void *func, void **arg
 cudaError_t cudaLaunchHostFunc(cudaStream_t stream, void (*fn)(void *userData), void *userData) {
     if (!validateStreamArgument(stream)) {
         return last_error;
+    }
+    if (fake_gpu::cuda::graph::stream_is_capturing(stream)) {
+        return setLastError(fake_gpu::cuda::graph::capture_host(stream, fn, userData));
     }
 
     // Simplified: just execute the function directly after validating the stream handle.
@@ -1240,14 +1273,11 @@ cudaError_t cudaStreamUpdateCaptureDependencies(cudaStream_t stream, cudaGraphNo
     if (!validateStreamArgument(stream)) {
         return last_error;
     }
-
-    if (rejectUnsupportedApi(
-            "cudaStreamUpdateCaptureDependencies",
-            "capture_dependencies_not_materialized")) {
-        return last_error;
-    }
-    FGPU_LOG("[FakeCUDART] cudaStreamUpdateCaptureDependencies (stub)\n");
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::stream_update_capture_dependencies(
+        stream, dependencies, numDependencies, flags);
+    FGPU_LOG("[FakeCUDART] cudaStreamUpdateCaptureDependencies num=%zu flags=%u status=%d\n",
+             numDependencies, flags, status);
+    return setLastError(status);
 }
 
 // ============================================================================
@@ -1339,24 +1369,26 @@ cudaError_t cudaDeviceGetStreamPriorityRange(int *leastPriority, int *greatestPr
 cudaError_t cudaMallocPitch(void **devPtr, size_t *pitch, size_t width, size_t height) {
     if (!devPtr || !pitch) return setLastError(cudaErrorInvalidValue);
 
-    // Align pitch to 512 bytes
-    *pitch = (width + 511) & ~511;
-    size_t size = (*pitch) * height;
+    constexpr size_t alignment = 512;
+    constexpr size_t max_size = std::numeric_limits<size_t>::max();
+    if (width > max_size - (alignment - 1)) return setLastError(cudaErrorMemoryAllocation);
+    const size_t row_bytes = (width + alignment - 1) & ~(alignment - 1);
+    if (height && row_bytes > max_size / height) return setLastError(cudaErrorMemoryAllocation);
 
-    if (allocDevice(devPtr, size) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaMallocPitch allocated %zu bytes (pitch=%zu)\n", size, *pitch);
-    }
-    return last_error;
+    const cudaError_t result = allocDevice(devPtr, row_bytes * height);
+    if (result == cudaSuccess) *pitch = row_bytes;
+    return result;
 }
 
-cudaError_t cudaMalloc3D(void **devPtr, size_t width, size_t height, size_t depth) {
-    if (!devPtr) return setLastError(cudaErrorInvalidValue);
-
-    size_t size = width * height * depth;
-    if (allocDevice(devPtr, size) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaMalloc3D allocated %zu bytes\n", size);
+cudaError_t cudaMalloc3D(cudaPitchedPtr *pitchedDevPtr, cudaExtent extent) {
+    if (!pitchedDevPtr) return setLastError(cudaErrorInvalidValue);
+    if (extent.depth && extent.height > std::numeric_limits<size_t>::max() / extent.depth) {
+        return setLastError(cudaErrorMemoryAllocation);
     }
-    return last_error;
+    cudaPitchedPtr volume{nullptr, 0, extent.width, extent.height};
+    const cudaError_t result = cudaMallocPitch(&volume.ptr, &volume.pitch, extent.width, extent.height * extent.depth);
+    if (result == cudaSuccess) *pitchedDevPtr = volume;
+    return result;
 }
 
 cudaError_t cudaMallocManaged(void **devPtr, size_t size, unsigned int flags) {
@@ -1389,7 +1421,8 @@ cudaError_t cudaFreeArray(void *array) {
 }
 
 cudaError_t cudaMemcpy2D(void *dst, size_t dpitch, const void *src, size_t spitch, size_t width, size_t height, cudaMemcpyKind kind) {
-    // Simplified: copy row by row
+    if (!width || !height) return setLastError(cudaSuccess);
+    if (width > dpitch || width > spitch) return setLastError(cudaErrorInvalidValue);
     for (size_t i = 0; i < height; i++) {
         const char *srcRow = (const char*)src + i * spitch;
         char *dstRow = (char*)dst + i * dpitch;
@@ -1405,25 +1438,73 @@ cudaError_t cudaMemcpy2DAsync(void *dst, size_t dpitch, const void *src, size_t 
         return last_error;
     }
 
-    // Simplified: do synchronous copy after validating the stream handle.
-    cudaMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
-    submitAsyncStreamOperation(stream);
+    if (cudaMemcpy2D(dst, dpitch, src, spitch, width, height, kind) == cudaSuccess) {
+        submitAsyncStreamOperation(stream);
+    }
     return last_error;
 }
 
-cudaError_t cudaMemcpy3D(const void *p) {
-    // Simplified: just succeed
+static cudaError_t validatePitchedRegion(const cudaPitchedPtr& ptr, cudaPos pos, cudaExtent extent) {
+    if (!ptr.ptr) return cudaErrorInvalidValue;
+    if (pos.x > ptr.pitch || extent.width > ptr.pitch - pos.x) return cudaErrorInvalidValue;
+    if (!ptr.ysize && extent.depth > 1) return cudaErrorInvalidPitchValue;
+    if (ptr.ysize && (pos.y > ptr.ysize || extent.height > ptr.ysize - pos.y)) return cudaErrorInvalidValue;
+
+    // cudaPitchedPtr has no depth field. Check the last row against the backing
+    // allocation when it is tracked, or against the addressable range for host memory.
+    size_t available = std::numeric_limits<size_t>::max() - reinterpret_cast<uintptr_t>(ptr.ptr);
+    int device = 0;
+    fake_gpu::GlobalState::instance().get_allocation_info(ptr.ptr, available, device);
+    const size_t row_end = pos.x + extent.width;
+    if (available < row_end) return cudaErrorInvalidValue;
+    const size_t max_row = (available - row_end) / ptr.pitch;
+    if (pos.y > max_row || extent.height - 1 > max_row - pos.y) return cudaErrorInvalidValue;
+    if (ptr.ysize) {
+        const size_t max_z = (max_row - pos.y - (extent.height - 1)) / ptr.ysize;
+        if (pos.z > max_z || extent.depth - 1 > max_z - pos.z) return cudaErrorInvalidValue;
+    }
+    return cudaSuccess;
+}
+
+static char* pitchedSlice(const cudaPitchedPtr& ptr, cudaPos pos, size_t slice) {
+    return static_cast<char*>(ptr.ptr) + ((pos.z + slice) * ptr.ysize + pos.y) * ptr.pitch + pos.x;
+}
+
+static cudaError_t copyPitchedVolume(const cudaMemcpy3DParms *p) {
+    if (!p) return setLastError(cudaErrorInvalidValue);
+    const cudaExtent extent = p->extent;
+    if (!extent.width || !extent.height || !extent.depth) return setLastError(cudaSuccess);
+    const cudaError_t src_status = validatePitchedRegion(p->srcPtr, p->srcPos, extent);
+    if (src_status != cudaSuccess) return setLastError(src_status);
+    const cudaError_t dst_status = validatePitchedRegion(p->dstPtr, p->dstPos, extent);
+    if (dst_status != cudaSuccess) return setLastError(dst_status);
+
+    for (size_t z = 0; z < extent.depth; ++z) {
+        const cudaError_t result = cudaMemcpy2D(
+            pitchedSlice(p->dstPtr, p->dstPos, z), p->dstPtr.pitch,
+            pitchedSlice(p->srcPtr, p->srcPos, z), p->srcPtr.pitch,
+            extent.width, extent.height, p->kind);
+        if (result != cudaSuccess) return result;
+    }
     return setLastError(cudaSuccess);
 }
 
-cudaError_t cudaMemcpy3DAsync(const void *p, cudaStream_t stream) {
-    if (!validateStreamArgument(stream)) {
+cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms *p) {
+    if (p && (p->srcArray || p->dstArray)) {
+        rejectUnsupportedApi("cudaMemcpy3D", "cuda_array_not_copied");
         return last_error;
     }
+    return copyPitchedVolume(p);
+}
 
-    // Simplified: just succeed after validating the stream handle.
-    last_error = cudaSuccess;
-    submitAsyncStreamOperation(stream);
+cudaError_t cudaMemcpy3DAsync(const cudaMemcpy3DParms *p, cudaStream_t stream) {
+    if (!validateStreamArgument(stream)) return last_error;
+    if (p && (p->srcArray || p->dstArray)) {
+        rejectUnsupportedApi("cudaMemcpy3DAsync", "cuda_array_not_copied");
+    } else {
+        copyPitchedVolume(p);
+    }
+    if (last_error == cudaSuccess) submitAsyncStreamOperation(stream);
     return last_error;
 }
 
@@ -1748,158 +1829,144 @@ cudaError_t cudaInitDevice(int device, unsigned int deviceFlags, unsigned int fl
 // ============================================================================
 
 cudaError_t cudaGraphCreate(cudaGraph_t *pGraph, unsigned int flags) {
-    if (newPlaceholder(pGraph) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphCreate\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::create_graph(pGraph, flags);
+    FGPU_LOG("[FakeCUDART] cudaGraphCreate status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphDestroy(cudaGraph_t graph) {
-    free(graph);
-    last_error = cudaSuccess;
-    FGPU_LOG("[FakeCUDART] cudaGraphDestroy\n");
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::destroy_graph(graph);
+    FGPU_LOG("[FakeCUDART] cudaGraphDestroy status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddKernelNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, const void *pNodeParams) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddKernelNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_kernel_node(
+        pGraphNode, graph, pDependencies, numDependencies,
+        static_cast<const cudaKernelNodeParams*>(pNodeParams), graphCallbacks());
+    FGPU_LOG("[FakeCUDART] cudaGraphAddKernelNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddMemcpyNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, const void *pCopyParams) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddMemcpyNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_memcpy_node(
+        pGraphNode, graph, pDependencies, numDependencies,
+        static_cast<const cudaMemcpy3DParms*>(pCopyParams));
+    FGPU_LOG("[FakeCUDART] cudaGraphAddMemcpyNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddMemsetNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, const void *pMemsetParams) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddMemsetNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_memset_node(
+        pGraphNode, graph, pDependencies, numDependencies,
+        static_cast<const cudaMemsetParams*>(pMemsetParams));
+    FGPU_LOG("[FakeCUDART] cudaGraphAddMemsetNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddHostNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, const void *pNodeParams) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddHostNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_host_node(
+        pGraphNode, graph, pDependencies, numDependencies,
+        static_cast<const cudaHostNodeParams*>(pNodeParams));
+    FGPU_LOG("[FakeCUDART] cudaGraphAddHostNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddChildGraphNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, cudaGraph_t childGraph) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddChildGraphNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_child_graph_node(
+        pGraphNode, graph, pDependencies, numDependencies, childGraph);
+    FGPU_LOG("[FakeCUDART] cudaGraphAddChildGraphNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddEmptyNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddEmptyNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_empty_node(
+        pGraphNode, graph, pDependencies, numDependencies);
+    FGPU_LOG("[FakeCUDART] cudaGraphAddEmptyNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddEventRecordNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, cudaEvent_t event) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddEventRecordNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_event_record_node(
+        pGraphNode, graph, pDependencies, numDependencies, event);
+    FGPU_LOG("[FakeCUDART] cudaGraphAddEventRecordNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphAddEventWaitNode(cudaGraphNode_t *pGraphNode, cudaGraph_t graph, const cudaGraphNode_t *pDependencies, size_t numDependencies, cudaEvent_t event) {
-    if (newPlaceholder(pGraphNode) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphAddEventWaitNode\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::add_event_wait_node(
+        pGraphNode, graph, pDependencies, numDependencies, event);
+    FGPU_LOG("[FakeCUDART] cudaGraphAddEventWaitNode status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphClone(cudaGraph_t *pGraphClone, cudaGraph_t originalGraph) {
-    if (newPlaceholder(pGraphClone) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphClone\n");
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::clone_graph(pGraphClone, originalGraph);
+    FGPU_LOG("[FakeCUDART] cudaGraphClone status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphNodeFindInClone(cudaGraphNode_t *pNode, cudaGraphNode_t originalNode, cudaGraph_t clonedGraph) {
-    if (!pNode) return setLastError(cudaErrorInvalidValue);
-
-    *pNode = originalNode;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::find_node_in_clone(pNode, originalNode, clonedGraph));
 }
 
 cudaError_t cudaGraphNodeGetType(cudaGraphNode_t node, cudaGraphNodeType *pType) {
-    if (!pType) return setLastError(cudaErrorInvalidValue);
-
-    *pType = cudaGraphNodeTypeKernel;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::node_get_type(node, pType));
 }
 
 cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *numNodes) {
-    if (!numNodes) return setLastError(cudaErrorInvalidValue);
-
-    *numNodes = 0;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::get_nodes(graph, nodes, numNodes));
 }
 
 cudaError_t cudaGraphGetRootNodes(cudaGraph_t graph, cudaGraphNode_t *pRootNodes, size_t *pNumRootNodes) {
-    if (!pNumRootNodes) return setLastError(cudaErrorInvalidValue);
-
-    *pNumRootNodes = 0;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::get_root_nodes(graph, pRootNodes, pNumRootNodes));
 }
 
 cudaError_t cudaGraphGetEdges(cudaGraph_t graph, cudaGraphNode_t *from, cudaGraphNode_t *to, size_t *numEdges) {
-    if (!numEdges) return setLastError(cudaErrorInvalidValue);
-
-    *numEdges = 0;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::get_edges(graph, from, to, numEdges));
 }
 
 cudaError_t cudaGraphNodeGetDependencies(cudaGraphNode_t node, cudaGraphNode_t *pDependencies, size_t *pNumDependencies) {
-    if (!pNumDependencies) return setLastError(cudaErrorInvalidValue);
-
-    *pNumDependencies = 0;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::node_get_dependencies(node, pDependencies, pNumDependencies));
 }
 
 cudaError_t cudaGraphNodeGetDependentNodes(cudaGraphNode_t node, cudaGraphNode_t *pDependentNodes, size_t *pNumDependentNodes) {
-    if (!pNumDependentNodes) return setLastError(cudaErrorInvalidValue);
-
-    *pNumDependentNodes = 0;
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::node_get_dependent_nodes(node, pDependentNodes, pNumDependentNodes));
 }
 
 cudaError_t cudaGraphAddDependencies(cudaGraph_t graph, const cudaGraphNode_t *from, const cudaGraphNode_t *to, size_t numDependencies) {
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::add_dependencies(graph, from, to, numDependencies));
 }
 
 cudaError_t cudaGraphRemoveDependencies(cudaGraph_t graph, const cudaGraphNode_t *from, const cudaGraphNode_t *to, size_t numDependencies) {
-    return setLastError(cudaSuccess);
+    return setLastError(fake_gpu::cuda::graph::remove_dependencies(graph, from, to, numDependencies));
 }
 
 cudaError_t cudaGraphInstantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph, cudaGraphNode_t *pErrorNode, char *pLogBuffer, size_t bufferSize) {
-    if (newPlaceholder(pGraphExec) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphInstantiate\n");
-    }
-    return last_error;
+    if (pErrorNode) *pErrorNode = nullptr;
+    if (pLogBuffer && bufferSize > 0) pLogBuffer[0] = '\0';
+    const cudaError_t status = fake_gpu::cuda::graph::instantiate_graph(pGraphExec, graph, 0);
+    FGPU_LOG("[FakeCUDART] cudaGraphInstantiate status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphInstantiateWithFlags(cudaGraphExec_t *pGraphExec, cudaGraph_t graph, unsigned long long flags) {
-    if (newPlaceholder(pGraphExec) == cudaSuccess) {
-        FGPU_LOG("[FakeCUDART] cudaGraphInstantiateWithFlags flags=%llu\n", flags);
-    }
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::instantiate_graph(pGraphExec, graph, flags);
+    FGPU_LOG("[FakeCUDART] cudaGraphInstantiateWithFlags flags=%llu status=%d\n", flags, status);
+    return setLastError(status);
+}
+
+cudaError_t cudaGraphExecKernelNodeSetParams(cudaGraphExec_t hGraphExec, cudaGraphNode_t node, const void *pNodeParams) {
+    const cudaError_t status = fake_gpu::cuda::graph::exec_kernel_node_set_params(
+        hGraphExec, node, static_cast<const cudaKernelNodeParams*>(pNodeParams), graphCallbacks());
+    FGPU_LOG("[FakeCUDART] cudaGraphExecKernelNodeSetParams status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphExecDestroy(cudaGraphExec_t graphExec) {
-    free(graphExec);
-    last_error = cudaSuccess;
-    FGPU_LOG("[FakeCUDART] cudaGraphExecDestroy\n");
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::destroy_exec(graphExec);
+    FGPU_LOG("[FakeCUDART] cudaGraphExecDestroy status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphLaunch(cudaGraphExec_t graphExec, cudaStream_t stream) {
@@ -1907,7 +1974,12 @@ cudaError_t cudaGraphLaunch(cudaGraphExec_t graphExec, cudaStream_t stream) {
     if (!validateStreamArgument(stream)) {
         return last_error;
     }
-    return rejectKernelApi("cudaGraphLaunch");
+    const cudaError_t status = fake_gpu::cuda::graph::launch_exec(graphExec, stream, graphCallbacks());
+    if (status == cudaSuccess) {
+        submitAsyncStreamOperation(stream);
+    }
+    FGPU_LOG("[FakeCUDART] cudaGraphLaunch status=%d\n", status);
+    return setLastError(status);
 }
 
 cudaError_t cudaGraphUpload(cudaGraphExec_t graphExec, cudaStream_t stream) {
@@ -1935,10 +2007,9 @@ cudaError_t cudaStreamBeginCapture(cudaStream_t stream, int mode) {
     if (!validateStreamArgument(stream)) {
         return last_error;
     }
-    if (!beginCapture(stream)) return setLastError(cudaErrorInvalidValue);
-    last_error = cudaSuccess;
-    FGPU_LOG("[FakeCUDART] cudaStreamBeginCapture mode=%d\n", mode);
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::stream_begin_capture(stream, mode);
+    FGPU_LOG("[FakeCUDART] cudaStreamBeginCapture mode=%d status=%d\n", mode, status);
+    return setLastError(status);
 }
 
 cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *pGraph) {
@@ -1948,12 +2019,9 @@ cudaError_t cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *pGraph) {
     }
 
     unsigned long long capture_id = 0;
-    if (!endCapture(stream, capture_id)) return setLastError(cudaErrorInvalidValue);
-
-    *pGraph = (cudaGraph_t)malloc(sizeof(void*));
-    last_error = cudaSuccess;
-    FGPU_LOG("[FakeCUDART] cudaStreamEndCapture capture_id=%llu\n", capture_id);
-    return last_error;
+    const cudaError_t status = fake_gpu::cuda::graph::stream_end_capture(stream, pGraph, &capture_id);
+    FGPU_LOG("[FakeCUDART] cudaStreamEndCapture capture_id=%llu status=%d\n", capture_id, status);
+    return setLastError(status);
 }
 
 cudaError_t cudaStreamIsCapturing(cudaStream_t stream, int *pCaptureStatus) {
@@ -1982,11 +2050,12 @@ cudaError_t cudaStreamGetCaptureInfo(cudaStream_t stream, int *captureStatus, un
 cudaError_t cudaThreadExchangeStreamCaptureMode(int *mode) {
     if (!mode) return setLastError(cudaErrorInvalidValue);
 
-    // Return current mode (simplified: always relaxed mode)
-    int oldMode = *mode;
-    *mode = 0;  // cudaStreamCaptureModeGlobal
+    static thread_local int current_mode = 0;
+    int oldMode = current_mode;
+    current_mode = *mode;
+    *mode = oldMode;
     last_error = cudaSuccess;
-    FGPU_LOG("[FakeCUDART] cudaThreadExchangeStreamCaptureMode old=%d new=0\n", oldMode);
+    FGPU_LOG("[FakeCUDART] cudaThreadExchangeStreamCaptureMode old=%d new=%d\n", oldMode, current_mode);
     return last_error;
 }
 
@@ -1996,11 +2065,12 @@ cudaError_t cudaStreamGetCaptureInfo_v2(cudaStream_t stream, int *captureStatus,
         return last_error;
     }
 
-    const CaptureState state = lookupCaptureState(stream);
-    *captureStatus = state.active ? 1 : 0;
-    if (id) *id = state.active ? state.id : 0;
-    if (graph) *graph = NULL;
-    if (numDependencies) *numDependencies = 0;
+    const auto info = fake_gpu::cuda::graph::stream_capture_info(stream);
+    *captureStatus = info.active ? 1 : 0;
+    if (id) *id = info.active ? info.id : 0;
+    if (graph) *graph = info.active ? info.graph : NULL;
+    if (dependencies) *dependencies = info.active ? info.dependencies : NULL;
+    if (numDependencies) *numDependencies = info.active ? info.num_dependencies : 0;
     return setLastError(cudaSuccess);
 }
 

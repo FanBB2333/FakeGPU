@@ -64,6 +64,52 @@ void test_registration_and_launch_configuration() {
     second.join();
 }
 
+void test_pitched_volume() {
+    const cudaExtent extent{7, 3, 2};
+    cudaPitchedPtr volume{};
+    CUDA_CHECK(cudaMalloc3D(&volume, extent));
+    check(volume.ptr && volume.pitch >= extent.width &&
+          volume.xsize == extent.width && volume.ysize == extent.height,
+          "pitched volume dimensions");
+    size_t bytes = 0;
+    check(cuMemGetAddressRange(nullptr, &bytes, reinterpret_cast<CUdeviceptr>(volume.ptr)) == CUDA_SUCCESS &&
+          bytes >= volume.pitch * extent.height * extent.depth, "allocation covers every pitched slice");
+    char source[] = "abcdef";
+    char result[sizeof(source)]{};
+    char* last_slice = static_cast<char*>(volume.ptr) + volume.pitch * extent.height;
+    CUDA_CHECK(cudaMemcpy2D(last_slice, volume.pitch, source, 3, 3, 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy2D(result, 3, last_slice, volume.pitch, 3, 2, cudaMemcpyDeviceToHost));
+    check(std::strcmp(result, source) == 0, "pitched row copy round trip");
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    check(cudaMemcpy2DAsync(result, 2, last_slice, volume.pitch, 3, 2, cudaMemcpyDeviceToHost, stream) ==
+          cudaErrorInvalidValue, "copy width exceeds row pitch");
+    CUDA_CHECK(cudaStreamQuery(stream));
+
+    char host[2][4] = {"abc", "def"};
+    cudaMemcpy3DParms upload{};
+    upload.srcPtr = {host, 4, 4, 1};
+    upload.srcPos = {1, 0, 0};
+    upload.dstPtr = volume;
+    upload.dstPos = {2, 2, 0};
+    upload.extent = {2, 1, 2};
+    upload.kind = cudaMemcpyHostToDevice;
+    CUDA_CHECK(cudaMemcpy3D(&upload));
+
+    char copied[2][3][7]{};
+    cudaMemcpy3DParms download{};
+    download.srcPtr = volume;
+    download.dstPtr = {copied, 7, 7, 3};
+    download.extent = extent;
+    download.kind = cudaMemcpyDeviceToHost;
+    CUDA_CHECK(cudaMemcpy3DAsync(&download, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    check(std::memcmp(&copied[0][2][2], "bc", 2) == 0 &&
+          std::memcmp(&copied[1][2][2], "ef", 2) == 0, "positioned copies span both slices");
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    CUDA_CHECK(cudaFree(volume.ptr));
+}
+
 void test_numerical_pipeline() {
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
@@ -180,6 +226,7 @@ void test_numerical_pipeline() {
 
 int main() {
     test_registration_and_launch_configuration();
+    test_pitched_volume();
     test_numerical_pipeline();
     std::puts("CUDA C++: registration, host threads, copies, streams, events and CPU cuBLAS passed");
 }

@@ -209,8 +209,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _print_status(document)
             return EXIT_SUCCESS
         last = 0
-        for event in client.call("events", after=0, limit=args.limit):
-            print(json.dumps(event) if args.json else format_event(event))
+        # With -n 0 -f, read the latest sequence number and print only new events.
+        limit = 1 if args.follow and args.limit == 0 else args.limit
+        for event in client.call("events", limit=limit):
+            if args.limit > 0:
+                print(json.dumps(event) if args.json else format_event(event))
             last = event["seq"]
         while args.follow:
             time.sleep(0.5)

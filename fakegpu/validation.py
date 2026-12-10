@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import itertools
 import json
 import os
@@ -409,7 +408,8 @@ def _run_case(execution: Mapping[str, Any], *, dry_run: bool) -> dict[str, Any]:
         "skip_reasons": [],
         "failures": [],
     }
-    skip_reasons = _prerequisite_failures(execution)
+    env = {**os.environ, **execution["env"]}
+    skip_reasons = _prerequisite_failures(execution, env)
     if skip_reasons:
         return {
             **base,
@@ -426,8 +426,6 @@ def _run_case(execution: Mapping[str, Any], *, dry_run: bool) -> dict[str, Any]:
             "duration_seconds": 0.0,
         }
 
-    env = dict(os.environ)
-    env.update(execution["env"])
     started = time.monotonic()
     timed_out = False
     start_error = None
@@ -482,25 +480,31 @@ def _run_case(execution: Mapping[str, Any], *, dry_run: bool) -> dict[str, Any]:
     }
 
 
-def _prerequisite_failures(execution: Mapping[str, Any]) -> list[str]:
+def _prerequisite_failures(execution: Mapping[str, Any], env: Mapping[str, str]) -> list[str]:
     requires = execution["requires"]
     cwd = Path(execution["cwd"])
     reasons = []
     platforms = _string_list(requires.get("platforms"))
     if platforms and sys.platform not in platforms:
         reasons.append(f"platform {sys.platform!r} is not in {', '.join(platforms)}")
+    search_path = os.pathsep.join(str(cwd / entry) for entry in os.get_exec_path(env))
     for command in _string_list(requires.get("commands")):
-        if shutil.which(command) is None:
+        executable = str(cwd / command) if os.path.dirname(command) else command
+        if shutil.which(executable, path=search_path) is None:
             reasons.append(f"required command not found: {command}")
     for module in _string_list(requires.get("python_modules")):
-        try:
-            available = importlib.util.find_spec(module) is not None
-        except (ImportError, ValueError):
-            available = False
-        if not available:
+        if not cwd.is_dir():
+            break  # The case will report its missing working directory on launch.
+        probe = subprocess.run(
+            [sys.executable, "-c",
+             "import importlib.util, sys; sys.exit(importlib.util.find_spec(sys.argv[1]) is None)",
+             module],
+            cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if probe.returncode:
             reasons.append(f"required Python module not found: {module}")
     for name in _string_list(requires.get("env")):
-        if not os.environ.get(name):
+        if not env.get(name):
             reasons.append(f"required environment variable is unset: {name}")
     for path_text in _string_list(requires.get("files")):
         path = Path(path_text)

@@ -130,6 +130,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="fp32",
         help="Profile peak for the roofline: fp32 (scalar FMA, default) or a tensor path such as tensor_bf16.",
     )
+    parser.add_argument(
+        "--image-count",
+        type=int,
+        default=0,
+        help="Number of input images per sequence for VLM vision encoder and projector modeling.",
+    )
+    parser.add_argument(
+        "--image-height",
+        type=int,
+        help="Input image height in pixels for VLM vision encoding (defaults to vision_config.image_size).",
+    )
+    parser.add_argument(
+        "--image-width",
+        type=int,
+        help="Input image width in pixels for VLM vision encoding (defaults to vision_config.image_size).",
+    )
+    parser.add_argument(
+        "--simulate-allocator",
+        action="store_true",
+        help="Replay lifecycle events through the modeled CUDACachingAllocator to estimate reserved memory and fragmentation.",
+    )
+    parser.add_argument(
+        "--alloc-conf",
+        help="PYTORCH_CUDA_ALLOC_CONF settings for allocator replay (e.g. expandable_segments:True).",
+    )
     add_json_path_argument(parser)
     args = parser.parse_args(argv)
 
@@ -158,8 +183,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             kv_cache_window_tokens=args.kv_cache_window_tokens,
             kv_cache_group_size=args.kv_cache_group_size,
             mla_kv_cache_layout=args.mla_kv_cache_layout,
+            image_count=args.image_count,
+            image_height=args.image_height,
+            image_width=args.image_width,
+            simulate_allocator=args.simulate_allocator,
+            alloc_conf=args.alloc_conf,
         )
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         usage_error(parser, exc)
 
     if args.json_path:
@@ -171,8 +201,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     compute = report["compute"]
     checkpoint = report["checkpoint"]
     print("FakeGPU LLM inference estimate")
-    if report["model"].get("has_vision_encoder"):
+    if report["model"].get("has_vision_encoder") and not report.get("vision"):
         print(f"  warning: {VISION_ESTIMATE_WARNING}")
+    if report.get("vision"):
+        vis = report["vision"]
+        print(
+            f"  vision: {vis['image_count']}x {vis['image_height']}x{vis['image_width']} "
+            f"({vis['visual_tokens_total']} visual tokens, "
+            f"peak act {_format_bytes(vis['peak_activation_bytes'])})"
+        )
     print(f"  parameters: {checkpoint['parameter_count']:,}")
     print(f"  checkpoint: {_format_bytes(checkpoint['checkpoint_bytes'])}")
     print(f"  tensor peak: {_format_bytes(memory['estimated_tensor_peak_bytes'])}")
@@ -195,6 +232,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{interval['lower'] * 1_000:.3f} / "
             f"{interval['expected'] * 1_000:.3f} / "
             f"{interval['upper'] * 1_000:.3f} ms"
+        )
+    if report.get("allocator_simulation") is not None:
+        sim = report["allocator_simulation"]
+        print(
+            "  allocator replay: "
+            f"allocated {_format_bytes(sim['allocated_peak_bytes'])}, "
+            f"simulated reserved {_format_bytes(sim['simulated_reserved_peak_bytes'])} "
+            f"(+{_format_bytes(sim['fragmentation_overhead_bytes'])}, "
+            f"{sim['reliability']})"
         )
     return 0
 

@@ -76,8 +76,8 @@
     {
       "api": "cudaGraphLaunch",
       "library": "cudart",
-      "classification": "not_executed",
-      "simulate_behavior": "This launch path is not executed and always returns not supported, independently of the unsupported-API policy.",
+      "classification": "cpu_graph_execution",
+      "simulate_behavior": "Executes instantiated CUDA graphs (kernel, memcpy, memset, host, event, empty, and child-graph nodes) synchronously on CPU in topological order. Invalid handles return cudaErrorInvalidValue.",
       "policy_enforced": false
     },
     {
@@ -107,6 +107,20 @@
       "classification": "not_executed",
       "simulate_behavior": "This launch path is not executed and always returns not supported, independently of the unsupported-API policy.",
       "policy_enforced": false
+    },
+    {
+      "api": "cudaMemcpy3D",
+      "library": "cudart",
+      "classification": "stateful_simulation",
+      "simulate_behavior": "Copies positioned regions between pitched pointers. Copies involving a CUDA array skip data movement and follow the unsupported-API policy.",
+      "policy_enforced": true
+    },
+    {
+      "api": "cudaMemcpy3DAsync",
+      "library": "cudart",
+      "classification": "stateful_simulation",
+      "simulate_behavior": "Copies positioned regions between pitched pointers synchronously and records successful calls on the stream. Copies involving a CUDA array skip data movement and follow the unsupported-API policy.",
+      "policy_enforced": true
     },
     {
       "api": "cudaStreamAddCallback",
@@ -139,9 +153,9 @@
     {
       "api": "cudaStreamUpdateCaptureDependencies",
       "library": "cudart",
-      "classification": "state_not_materialized",
-      "simulate_behavior": "Capture dependency changes are not materialized.",
-      "policy_enforced": true
+      "classification": "stateful_simulation",
+      "simulate_behavior": "Updates the active stream-capture dependency frontier (add or replace) on the captured CUDA graph.",
+      "policy_enforced": false
     },
     {
       "api": "cudaImportExternalMemory",
@@ -456,6 +470,13 @@
       "library": "cublas",
       "classification": "mixed_numeric_and_compatibility",
       "simulate_behavior": "Supported CPU paths read real-valued alpha/beta according to computeType and execute numerically; unsupported data or compute types, disabled CPU execution, and skipped GEMM computation obey the unsupported-API policy. Unknown compute types skip computation without writing output.",
+      "policy_enforced": true
+    },
+    {
+      "api": "cublasGemmGroupedBatchedEx",
+      "library": "cublas",
+      "classification": "mixed_numeric_and_compatibility",
+      "simulate_behavior": "Supported CPU paths execute grouped GEMM batches numerically with real-valued alpha/beta according to computeType; unsupported data or compute types, disabled CPU execution, and skipped GEMM computation obey the unsupported-API policy.",
       "policy_enforced": true
     },
     {

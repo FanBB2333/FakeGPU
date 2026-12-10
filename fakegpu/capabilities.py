@@ -534,23 +534,20 @@ def _native_library_paths(root: Path) -> list[Path]:
     }
     canonical_names = {
         "cuda_driver": ("libcuda.so.1", "libcuda.dylib"),
-        "cudart": ("libcudart.so.12", "libcudart.dylib"),
-        "cublas": ("libcublas.so.12", "libcublas.dylib"),
+        "cudart": ("libcudart.so.12", "libcudart.so.13", "libcudart.dylib"),
+        "cublas": ("libcublas.so.12", "libcublas.so.13", "libcublas.dylib"),
         "nvml": ("libnvidia-ml.so.1", "libnvidia-ml.dylib"),
         "nccl": ("libnccl.so.2", "libnccl.dylib"),
     }
     selected: list[Path] = []
     for library_id in ("cuda_driver", "cudart", "cublas", "nvml", "nccl"):
-        canonical = next(
-            (
-                root / name
-                for name in canonical_names[library_id]
-                if (root / name).is_file()
-            ),
-            None,
-        )
-        if canonical is not None:
-            selected.append(canonical)
+        canonicals = [
+            root / name
+            for name in canonical_names[library_id]
+            if (root / name).is_file()
+        ]
+        if canonicals:
+            selected.extend(canonicals)
             continue
         candidates = sorted(
             {

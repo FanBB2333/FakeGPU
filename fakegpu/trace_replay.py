@@ -459,11 +459,11 @@ def _profile_summary(
 def _remove_fusion_double_counts(
     events: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    fused_ids: dict[str, set[str]] = defaultdict(set)
+    fused_ids: dict[tuple[int, str], set[str]] = defaultdict(set)
     for event in events:
         profile = event.get("operator_profile")
         if event["fusion_id"] is not None and profile is not None:
-            fused_ids[str(event["fusion_id"])].update(
+            fused_ids[event["rank"], str(event["fusion_id"])].update(
                 str(name) for name in profile["fused_operators"]
             )
     # An event already covered by a fused operator profile is dropped from
@@ -472,7 +472,7 @@ def _remove_fusion_double_counts(
         event
         for event in events
         if event["fusion_id"] is None
-        or str(event["name"]) not in fused_ids.get(str(event["fusion_id"]), ())
+        or event["name"] not in fused_ids.get((event["rank"], str(event["fusion_id"])), ())
         or event.get("operator_profile", {}).get("fused_operators")
     ]
 

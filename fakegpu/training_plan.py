@@ -71,6 +71,9 @@ def estimate_training_plan(
     parameter_element_bytes: int = 2,
     parameter_shapes: Sequence[Sequence[int]] | None = None,
     hidden_size: int | None = None,
+    simulate_allocator: bool = False,
+    alloc_conf: str | None = None,
+    device_memory_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Estimate rank-local training memory from a normalized configuration.
 
@@ -106,6 +109,16 @@ def estimate_training_plan(
         raise TrainingPlanError(
             "optimizer must be adam, adamw, sgd, or sgd_momentum"
         )
+    if not isinstance(simulate_allocator, bool):
+        raise TrainingPlanError("simulate_allocator must be a boolean")
+    if alloc_conf is not None and not isinstance(alloc_conf, str):
+        raise TrainingPlanError("alloc_conf must be a string")
+    if device_memory_bytes is not None and (
+        not isinstance(device_memory_bytes, int)
+        or isinstance(device_memory_bytes, bool)
+        or device_memory_bytes <= 0
+    ):
+        raise TrainingPlanError("device_memory_bytes must be a positive integer")
 
     normalized = dict(config)
     configured_world_size = int(normalized.get("world_size", 1) or 1)
@@ -441,6 +454,24 @@ def estimate_training_plan(
     }
     if parameter_layout is not None:
         report["sharding"]["parameter_layout"] = parameter_layout
+    if simulate_allocator:
+        from ._allocator_replay import (
+            build_training_lifecycle_events,
+            replay_allocator_events,
+            resolve_replay_capacity_bytes,
+        )
+
+        capacity_bytes, capacity_source = resolve_replay_capacity_bytes(
+            int(peak),
+            explicit_capacity_bytes=device_memory_bytes,
+        )
+        replay_result = replay_allocator_events(
+            build_training_lifecycle_events(report),
+            device_memory_bytes=capacity_bytes,
+            alloc_conf=alloc_conf,
+        )
+        replay_result["capacity_source"] = capacity_source
+        report["allocator_simulation"] = replay_result
     return report
 
 
@@ -479,6 +510,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             "as the HF Trainer and Accelerate do."
         ),
     )
+    parser.add_argument(
+        "--simulate-allocator",
+        action="store_true",
+        help=(
+            "Replay lifecycle events through the modeled CUDACachingAllocator "
+            "to estimate reserved memory and fragmentation."
+        ),
+    )
+    parser.add_argument(
+        "--alloc-conf",
+        help=(
+            "PYTORCH_CUDA_ALLOC_CONF settings for allocator replay "
+            "(e.g. expandable_segments:True)."
+        ),
+    )
     add_json_path_argument(parser)
     args = parser.parse_args(argv)
     try:
@@ -504,6 +550,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             parameter_element_bytes=args.parameter_element_bytes,
             parameter_shapes=shapes,
             hidden_size=args.hidden_size,
+            simulate_allocator=args.simulate_allocator,
+            alloc_conf=args.alloc_conf,
         )
         if args.json_path:
             emit_json_report(args.json_path, report, "Training plan")
@@ -513,6 +561,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (
             OSError,
             ValueError,
+            RuntimeError,
            ) as exc:
         usage_error(parser, exc)
 
@@ -1183,6 +1232,15 @@ def _print_report(report: Mapping[str, Any]) -> None:
         "  CPU offload: "
         f"{int(report['cpu_offload']['total_bytes']) / 2**30:.3f} GiB"
     )
+    if report.get("allocator_simulation") is not None:
+        sim = report["allocator_simulation"]
+        print(
+            "  allocator replay: "
+            f"allocated {int(sim['allocated_peak_bytes']) / 2**30:.3f} GiB, "
+            f"simulated reserved {int(sim['simulated_reserved_peak_bytes']) / 2**30:.3f} GiB "
+            f"(+{int(sim['fragmentation_overhead_bytes']) / 2**30:.3f} GiB, "
+            f"{sim['reliability']})"
+        )
 
 
 __all__ = [

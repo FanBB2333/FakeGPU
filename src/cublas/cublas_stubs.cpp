@@ -55,10 +55,14 @@ static void fillRandomBytes(void *data, size_t bytes) {
 // else ever reaches a size that is used.
 static size_t getDataTypeSize(int dataType) {
     switch (dataType) {
-        case 0: return 4;   // CUDA_R_32F
-        case 1: return 8;   // CUDA_R_64F
-        case 2: return 2;   // CUDA_R_16F
-        case 14: return 2;  // CUDA_R_16BF
+        case CUDA_R_32F: return 4;
+        case CUDA_R_64F: return 8;
+        case CUDA_R_16F: return 2;
+        case CUDA_R_8I: return 1;
+        case CUDA_R_32I: return 4;
+        case CUDA_R_16BF: return 2;
+        case CUDA_R_8F_E4M3: return 1;
+        case CUDA_R_8F_E5M2: return 1;
         default:
             return 4; // fallback to float size
     }
@@ -299,19 +303,193 @@ uint16_t float_to_bf16(float f) {
     return static_cast<uint16_t>(bits >> 16);
 }
 
+// IEEE-like OCP FP8 E4M3FN (1 sign, 4 exponent bias=7, 3 mantissa; no Inf; 0x7F/0xFF = NaN; max = 448.0).
+float fp8_e4m3_to_float(uint8_t bits) {
+    const uint32_t sign = static_cast<uint32_t>(bits >> 7) << 31;
+    const uint32_t exp = (bits >> 3) & 0xFu;
+    const uint32_t mant = bits & 0x7u;
+
+    uint32_t out_bits = 0;
+    if (exp == 0xFu && mant == 0x7u) {
+        // NaN
+        out_bits = sign | 0x7FC00000u;
+    } else if (exp == 0u) {
+        if (mant == 0u) {
+            out_bits = sign;
+        } else {
+            float val = std::ldexp(static_cast<float>(mant), -9);
+            if (sign) val = -val;
+            return val;
+        }
+    } else {
+        const uint32_t exp32 = exp + (127u - 7u);
+        out_bits = sign | (exp32 << 23) | (mant << 20);
+    }
+
+    float out = 0.0f;
+    std::memcpy(&out, &out_bits, sizeof(out));
+    return out;
+}
+
+// Saturating finite round-to-nearest-even conversion to FP8 E4M3FN (cuBLASLt SATFINITE semantics).
+uint8_t float_to_fp8_e4m3(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+
+    if (abs_bits > 0x7F800000u) {
+        return static_cast<uint8_t>(sign | 0x7Fu); // NaN
+    }
+    // 448.0f = 0x43E00000; saturate overflow and Inf to max finite 0x7E.
+    if (abs_bits >= 0x43E00000u) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    // Half of minimum subnormal (2^-10 = 0x3A800000) rounds to 0 (even).
+    if (abs_bits <= 0x3A800000u) {
+        return sign;
+    }
+
+    int32_t exp = static_cast<int32_t>((abs_bits >> 23) & 0xFFu) - 127 + 7;
+    uint32_t mant = abs_bits & 0x7FFFFFu;
+
+    if (exp <= 0) {
+        mant |= 0x800000u;
+        const int shift = 1 - exp;
+        const int total_shift = shift + 20;
+        uint32_t q = mant >> total_shift;
+        const uint32_t round_bit = (mant >> (total_shift - 1)) & 1u;
+        const uint32_t sticky = mant & ((1u << (total_shift - 1)) - 1u);
+        if (round_bit && (sticky || (q & 1u))) {
+            q++;
+        }
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(q));
+    }
+
+    uint32_t m3 = mant >> 20;
+    const uint32_t round_bit = (mant >> 19) & 1u;
+    const uint32_t sticky = mant & 0x7FFFFu;
+    if (round_bit && (sticky || (m3 & 1u))) {
+        m3++;
+    }
+    if (m3 == 8u) {
+        m3 = 0u;
+        exp++;
+    }
+    uint8_t res = static_cast<uint8_t>((static_cast<uint32_t>(exp) << 3) | (m3 & 0x7u));
+    if (res >= 0x7Fu) {
+        res = 0x7Eu;
+    }
+    return static_cast<uint8_t>(sign | res);
+}
+
+// IEEE-754 FP8 E5M2 (1 sign, 5 exponent bias=15, 2 mantissa; 0x7C/0xFC = Inf; 0x7D..0x7F = NaN; max = 57344.0).
+float fp8_e5m2_to_float(uint8_t bits) {
+    const uint32_t sign = static_cast<uint32_t>(bits >> 7) << 31;
+    const uint32_t exp = (bits >> 2) & 0x1Fu;
+    const uint32_t mant = bits & 0x3u;
+
+    uint32_t out_bits = 0;
+    if (exp == 0x1Fu) {
+        if (mant == 0u) {
+            out_bits = sign | 0x7F800000u; // Inf
+        } else {
+            out_bits = sign | 0x7FC00000u | (mant << 21); // quiet NaN
+        }
+    } else if (exp == 0u) {
+        if (mant == 0u) {
+            out_bits = sign;
+        } else {
+            float val = std::ldexp(static_cast<float>(mant), -16);
+            if (sign) val = -val;
+            return val;
+        }
+    } else {
+        const uint32_t exp32 = exp + (127u - 15u);
+        out_bits = sign | (exp32 << 23) | (mant << 21);
+    }
+
+    float out = 0.0f;
+    std::memcpy(&out, &out_bits, sizeof(out));
+    return out;
+}
+
+// Saturating finite round-to-nearest-even conversion to FP8 E5M2 (cuBLASLt SATFINITE semantics).
+uint8_t float_to_fp8_e5m2(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint8_t sign = static_cast<uint8_t>((bits >> 24) & 0x80u);
+    const uint32_t abs_bits = bits & 0x7FFFFFFFu;
+
+    if (abs_bits > 0x7F800000u) {
+        return static_cast<uint8_t>(sign | 0x7Fu); // NaN
+    }
+    // 57344.0f = 0x47600000; saturate overflow and Inf to max finite 0x7B.
+    if (abs_bits >= 0x47600000u) {
+        return static_cast<uint8_t>(sign | 0x7Bu);
+    }
+    // Half of minimum subnormal (2^-17 = 0x37000000) rounds to 0 (even).
+    if (abs_bits <= 0x37000000u) {
+        return sign;
+    }
+
+    int32_t exp = static_cast<int32_t>((abs_bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = abs_bits & 0x7FFFFFu;
+
+    if (exp <= 0) {
+        mant |= 0x800000u;
+        const int shift = 1 - exp;
+        const int total_shift = shift + 21;
+        uint32_t q = mant >> total_shift;
+        const uint32_t round_bit = (mant >> (total_shift - 1)) & 1u;
+        const uint32_t sticky = mant & ((1u << (total_shift - 1)) - 1u);
+        if (round_bit && (sticky || (q & 1u))) {
+            q++;
+        }
+        return static_cast<uint8_t>(sign | static_cast<uint8_t>(q));
+    }
+
+    uint32_t m2 = mant >> 21;
+    const uint32_t round_bit = (mant >> 20) & 1u;
+    const uint32_t sticky = mant & 0xFFFFFu;
+    if (round_bit && (sticky || (m2 & 1u))) {
+        m2++;
+    }
+    if (m2 == 4u) {
+        m2 = 0u;
+        exp++;
+    }
+    if (exp >= 31) {
+        return static_cast<uint8_t>(sign | 0x7Bu);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp) << 2) | (m2 & 0x3u));
+}
+
 double read_scalar_typed(const void* ptr, int dataType) {
     switch (dataType) {
-        case 0:  // CUDA_R_32F
+        case CUDA_R_32F:
             return static_cast<double>(*reinterpret_cast<const float*>(ptr));
-        case 1:  // CUDA_R_64F
+        case CUDA_R_64F:
             return *reinterpret_cast<const double*>(ptr);
-        case 2: { // CUDA_R_16F
+        case CUDA_R_16F: {
             const __half h = *reinterpret_cast<const __half*>(ptr);
             return static_cast<double>(half_to_float(h));
         }
-        case 14: { // CUDA_R_16BF
+        case CUDA_R_8I:
+            return static_cast<double>(*reinterpret_cast<const int8_t*>(ptr));
+        case CUDA_R_32I:
+            return static_cast<double>(*reinterpret_cast<const int32_t*>(ptr));
+        case CUDA_R_16BF: {
             const uint16_t v = *reinterpret_cast<const uint16_t*>(ptr);
             return static_cast<double>(bf16_to_float(v));
+        }
+        case CUDA_R_8F_E4M3: {
+            const uint8_t v = *reinterpret_cast<const uint8_t*>(ptr);
+            return static_cast<double>(fp8_e4m3_to_float(v));
+        }
+        case CUDA_R_8F_E5M2: {
+            const uint8_t v = *reinterpret_cast<const uint8_t*>(ptr);
+            return static_cast<double>(fp8_e5m2_to_float(v));
         }
         default:
             return static_cast<double>(*reinterpret_cast<const float*>(ptr));
@@ -320,21 +498,25 @@ double read_scalar_typed(const void* ptr, int dataType) {
 
 int gemm_scale_type(int computeType) {
     switch (computeType) {
-        case 2:  // Legacy CUDA_R_16F compute type.
+        case CUDA_R_16F:  // Legacy CUDA_R_16F compute type.
         case CUBLAS_COMPUTE_16F:
         case CUBLAS_COMPUTE_16F_PEDANTIC:
-            return 2;  // CUDA_R_16F
-        case 1:  // Legacy CUDA_R_64F compute type.
+            return CUDA_R_16F;
+        case CUDA_R_64F:  // Legacy CUDA_R_64F compute type.
         case CUBLAS_COMPUTE_64F:
         case CUBLAS_COMPUTE_64F_PEDANTIC:
-            return 1;  // CUDA_R_64F
-        case 0:  // Legacy CUDA_R_32F compute type.
+            return CUDA_R_64F;
+        case CUDA_R_32I:  // Legacy CUDA_R_32I compute type.
+        case CUBLAS_COMPUTE_32I:
+        case CUBLAS_COMPUTE_32I_PEDANTIC:
+            return CUDA_R_32I;
+        case CUDA_R_32F:  // Legacy CUDA_R_32F compute type.
         case CUBLAS_COMPUTE_32F:
         case CUBLAS_COMPUTE_32F_PEDANTIC:
         case CUBLAS_COMPUTE_32F_FAST_16F:
         case CUBLAS_COMPUTE_32F_FAST_16BF:
         case CUBLAS_COMPUTE_32F_FAST_TF32:
-            return 0;  // CUDA_R_32F
+            return CUDA_R_32F;
         default:
             return -1;
     }
@@ -348,23 +530,65 @@ double read_elem(const void* base, int dataType, size_t idx) {
 void write_elem(void* base, int dataType, size_t idx, double value) {
     char* p = reinterpret_cast<char*>(base) + idx * getDataTypeSize(dataType);
     switch (dataType) {
-        case 0: { // CUDA_R_32F
+        case CUDA_R_32F: {
             float out = static_cast<float>(value);
             std::memcpy(p, &out, sizeof(out));
             return;
         }
-        case 1: { // CUDA_R_64F
+        case CUDA_R_64F: {
             double out = value;
             std::memcpy(p, &out, sizeof(out));
             return;
         }
-        case 2: { // CUDA_R_16F
+        case CUDA_R_16F: {
             __half out = float_to_half(static_cast<float>(value));
             std::memcpy(p, &out, sizeof(out));
             return;
         }
-        case 14: { // CUDA_R_16BF
+        case CUDA_R_8I: {
+            int8_t out = 0;
+            if (!std::isnan(value)) {
+                const double rounded = std::nearbyint(value);
+                if (rounded >= 127.0) {
+                    out = 127;
+                } else if (rounded <= -128.0) {
+                    out = -128;
+                } else {
+                    out = static_cast<int8_t>(rounded);
+                }
+            }
+            std::memcpy(p, &out, sizeof(out));
+            return;
+        }
+        case CUDA_R_32I: {
+            int32_t out = 0;
+            if (!std::isnan(value)) {
+                const double rounded = std::nearbyint(value);
+                constexpr double kMinI32 = static_cast<double>(std::numeric_limits<int32_t>::min());
+                constexpr double kMaxI32 = static_cast<double>(std::numeric_limits<int32_t>::max());
+                if (rounded >= kMaxI32) {
+                    out = std::numeric_limits<int32_t>::max();
+                } else if (rounded <= kMinI32) {
+                    out = std::numeric_limits<int32_t>::min();
+                } else {
+                    out = static_cast<int32_t>(rounded);
+                }
+            }
+            std::memcpy(p, &out, sizeof(out));
+            return;
+        }
+        case CUDA_R_16BF: {
             const uint16_t out = float_to_bf16(static_cast<float>(value));
+            std::memcpy(p, &out, sizeof(out));
+            return;
+        }
+        case CUDA_R_8F_E4M3: {
+            const uint8_t out = float_to_fp8_e4m3(static_cast<float>(value));
+            std::memcpy(p, &out, sizeof(out));
+            return;
+        }
+        case CUDA_R_8F_E5M2: {
+            const uint8_t out = float_to_fp8_e5m2(static_cast<float>(value));
             std::memcpy(p, &out, sizeof(out));
             return;
         }
@@ -709,10 +933,14 @@ cublasStatus_t with_handle(cublasHandle_t handle, F&& f) {
 
 bool is_supported_gemm_datatype(int dataType) {
     switch (dataType) {
-        case 0:  // CUDA_R_32F
-        case 1:  // CUDA_R_64F
-        case 2:  // CUDA_R_16F
-        case 14: // CUDA_R_16BF
+        case CUDA_R_32F:
+        case CUDA_R_64F:
+        case CUDA_R_16F:
+        case CUDA_R_8I:
+        case CUDA_R_32I:
+        case CUDA_R_16BF:
+        case CUDA_R_8F_E4M3:
+        case CUDA_R_8F_E5M2:
             return true;
         default:
             return false;
@@ -721,6 +949,10 @@ bool is_supported_gemm_datatype(int dataType) {
 
 cublasStatus_t check_device_dtype_compat(int cuda_data_type, const char* op_name) {
     auto gpu_dtype = fake_gpu::cuda_dtype_to_gpu_dtype(cuda_data_type);
+    if (!gpu_dtype.has_value() &&
+        (cuda_data_type == CUDA_R_8F_E4M3 || cuda_data_type == CUDA_R_8F_E5M2)) {
+        gpu_dtype = fake_gpu::GpuDataType::FP8;
+    }
     if (!gpu_dtype.has_value()) {
         return CUBLAS_STATUS_SUCCESS;
     }
@@ -1675,6 +1907,168 @@ cublasStatus_t cublasGemmBatchedEx(cublasHandle_t handle, cublasOperation_t tran
     return CUBLAS_STATUS_SUCCESS;
 }
 
+cublasStatus_t cublasGemmGroupedBatchedEx(
+    cublasHandle_t handle,
+    const cublasOperation_t transa_array[],
+    const cublasOperation_t transb_array[],
+    const int m_array[],
+    const int n_array[],
+    const int k_array[],
+    const void *alpha_array,
+    const void *const Aarray[],
+    int Atype,
+    const int lda_array[],
+    const void *const Barray[],
+    int Btype,
+    const int ldb_array[],
+    const void *beta_array,
+    void *const Carray[],
+    int Ctype,
+    const int ldc_array[],
+    int group_count,
+    const int group_size[],
+    int computeType
+) {
+    if (group_count < 0) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    if (group_count == 0) {
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    if (!transa_array || !transb_array || !m_array || !n_array || !k_array ||
+        !alpha_array || !Aarray || !lda_array || !Barray || !ldb_array ||
+        !beta_array || !Carray || !ldc_array || !group_size) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    {
+        cublasStatus_t compat = check_device_dtype_compat(Atype, "cublasGemmGroupedBatchedEx");
+        if (compat != CUBLAS_STATUS_SUCCESS) return compat;
+        if (Btype != Atype) {
+            compat = check_device_dtype_compat(Btype, "cublasGemmGroupedBatchedEx");
+            if (compat != CUBLAS_STATUS_SUCCESS) return compat;
+        }
+        if (Ctype != Atype && Ctype != Btype) {
+            compat = check_device_dtype_compat(Ctype, "cublasGemmGroupedBatchedEx");
+            if (compat != CUBLAS_STATUS_SUCCESS) return compat;
+        }
+    }
+
+    // Validate per-group dimensions and compute total FLOPs and output device anchor.
+    uint64_t total_flops = 0;
+    const void* first_c_ptr = nullptr;
+    size_t total_batches = 0;
+    for (int g = 0; g < group_count; ++g) {
+        if (group_size[g] < 0) {
+            return CUBLAS_STATUS_INVALID_VALUE;
+        }
+        const cublasStatus_t arguments = check_gemm_arguments(
+            transa_array[g], transb_array[g], m_array[g], n_array[g], k_array[g],
+            lda_array[g], ldb_array[g], ldc_array[g]);
+        if (arguments != CUBLAS_STATUS_SUCCESS) {
+            return arguments;
+        }
+        for (int j = 0; j < group_size[g]; ++j) {
+            const size_t idx = total_batches + static_cast<size_t>(j);
+            if (!Aarray[idx] || !Barray[idx] || !Carray[idx]) {
+                return CUBLAS_STATUS_INVALID_VALUE;
+            }
+            if (!first_c_ptr) {
+                first_c_ptr = Carray[idx];
+            }
+        }
+        if (m_array[g] > 0 && n_array[g] > 0 && k_array[g] > 0 && group_size[g] > 0) {
+            const uint64_t group_flops = gemm_flops_u64(
+                static_cast<uint64_t>(m_array[g]),
+                static_cast<uint64_t>(n_array[g]),
+                static_cast<uint64_t>(k_array[g]),
+                static_cast<uint64_t>(group_size[g]));
+            total_flops = clamp_u128_to_u64(static_cast<__int128>(total_flops) + static_cast<__int128>(group_flops));
+        }
+        total_batches += static_cast<size_t>(group_size[g]);
+    }
+
+#if FAKEGPU_CPU_SIMULATION
+    if (!is_supported_gemm_datatype(Atype) || !is_supported_gemm_datatype(Btype) || !is_supported_gemm_datatype(Ctype)) {
+        if (fake_gpu::record_unsupported_api("cublasGemmGroupedBatchedEx", "unsupported_dtype")) {
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+        FGPU_LOG("[FakeCUBLAS] cublasGemmGroupedBatchedEx unsupported types A=%d B=%d C=%d; skipping cpu compute\n",
+                 Atype, Btype, Ctype);
+        if (total_flops > 0 && first_c_ptr) {
+            fake_gpu::GlobalState::instance().record_cublas_gemm_typed(first_c_ptr, total_flops, Atype);
+        }
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    const int scale_type = gemm_scale_type(computeType);
+    if (scale_type < 0) {
+        if (fake_gpu::record_unsupported_api("cublasGemmGroupedBatchedEx", "unsupported_compute_type")) {
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        }
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    const size_t scale_elem_size = getDataTypeSize(scale_type);
+    const size_t a_elem_size = getDataTypeSize(Atype);
+    const size_t b_elem_size = getDataTypeSize(Btype);
+    const size_t c_elem_size = getDataTypeSize(Ctype);
+
+    size_t idx = 0;
+    for (int g = 0; g < group_count; ++g) {
+        const double alpha = read_scalar_typed(
+            reinterpret_cast<const char*>(alpha_array) + static_cast<size_t>(g) * scale_elem_size,
+            scale_type);
+        const double beta = read_scalar_typed(
+            reinterpret_cast<const char*>(beta_array) + static_cast<size_t>(g) * scale_elem_size,
+            scale_type);
+        const cublasOperation_t transa = transa_array[g];
+        const cublasOperation_t transb = transb_array[g];
+        const int m = m_array[g];
+        const int n = n_array[g];
+        const int k = k_array[g];
+        const int lda = lda_array[g];
+        const int ldb = ldb_array[g];
+        const int ldc = ldc_array[g];
+
+        for (int j = 0; j < group_size[g]; ++j, ++idx) {
+            if (m == 0 || n == 0) {
+                continue;
+            }
+            const cublasStatus_t extents = check_gemm_extents(
+                transa, transb, m, n, k,
+                Aarray[idx], lda, a_elem_size,
+                Barray[idx], ldb, b_elem_size,
+                Carray[idx], ldc, c_elem_size);
+            if (extents != CUBLAS_STATUS_SUCCESS) {
+                return extents;
+            }
+            const cublasStatus_t status = gemm_col_major(
+                "cublasGemmGroupedBatchedEx",
+                transa, transb, m, n, k,
+                alpha, Aarray[idx], Atype, lda,
+                Barray[idx], Btype, ldb,
+                beta, Carray[idx], Ctype, ldc);
+            if (status != CUBLAS_STATUS_SUCCESS) {
+                return status;
+            }
+        }
+    }
+    FGPU_LOG("[FakeCUBLAS] cublasGemmGroupedBatchedEx group_count=%d total_batches=%zu (cpu)\n",
+             group_count, total_batches);
+#else
+    if (fake_gpu::record_unsupported_api("cublasGemmGroupedBatchedEx", "not_executed")) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    FGPU_LOG("[FakeCUBLAS] cublasGemmGroupedBatchedEx group_count=%d total_batches=%zu\n",
+             group_count, total_batches);
+#endif
+    if (total_flops > 0 && first_c_ptr) {
+        fake_gpu::GlobalState::instance().record_cublas_gemm_typed(first_c_ptr, total_flops, Atype);
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 // ============================================================================
 // TRSM (Triangular Solve)
 // ============================================================================
@@ -2353,12 +2747,29 @@ static constexpr int32_t kLtMatmulDescTransC = 5;
 static constexpr int32_t kLtMatmulDescEpilogue = 7;
 static constexpr int32_t kLtMatmulDescBiasPointer = 8;
 static constexpr int32_t kLtMatmulDescBiasBatchStride = 10;
+static constexpr int32_t kLtMatmulDescEpilogueAuxPointer = 11;
+static constexpr int32_t kLtMatmulDescEpilogueAuxLd = 12;
+static constexpr int32_t kLtMatmulDescEpilogueAuxBatchStride = 13;
+static constexpr int32_t kLtMatmulDescAScalePointer = 17;
+static constexpr int32_t kLtMatmulDescBScalePointer = 18;
+static constexpr int32_t kLtMatmulDescCScalePointer = 19;
+static constexpr int32_t kLtMatmulDescDScalePointer = 20;
+static constexpr int32_t kLtMatmulDescAmaxDPointer = 21;
+static constexpr int32_t kLtMatmulDescEpilogueAuxDataType = 22;
+static constexpr int32_t kLtMatmulDescEpilogueAuxScalePointer = 23;
+static constexpr int32_t kLtMatmulDescEpilogueAuxAmaxPointer = 24;
+static constexpr int32_t kLtMatmulDescFastAccum = 25;
 static constexpr int32_t kLtMatmulDescBiasDataType = 26;
 
 static constexpr uint32_t kLtEpilogueDefault = 1;
 static constexpr uint32_t kLtEpilogueRelu = 2;
 static constexpr uint32_t kLtEpilogueBias = 4;
 static constexpr uint32_t kLtEpilogueGelu = 32;
+static constexpr uint32_t kLtEpilogueAuxBit = 128;
+static constexpr uint32_t kLtEpilogueReluAux = kLtEpilogueRelu | kLtEpilogueAuxBit;
+static constexpr uint32_t kLtEpilogueReluAuxBias = kLtEpilogueReluAux | kLtEpilogueBias;
+static constexpr uint32_t kLtEpilogueGeluAux = kLtEpilogueGelu | kLtEpilogueAuxBit;
+static constexpr uint32_t kLtEpilogueGeluAuxBias = kLtEpilogueGeluAux | kLtEpilogueBias;
 
 struct LtMatmulDescState {
     int32_t computeType = 0;
@@ -2371,6 +2782,18 @@ struct LtMatmulDescState {
     const void* biasPointer = nullptr;
     int64_t biasBatchStride = 0;
     int32_t biasDataType = -1;
+    void* epilogueAuxPointer = nullptr;
+    int64_t epilogueAuxLd = 0;
+    int64_t epilogueAuxBatchStride = 0;
+    int32_t epilogueAuxDataType = -1;
+    const void* aScalePointer = nullptr;
+    const void* bScalePointer = nullptr;
+    const void* cScalePointer = nullptr;
+    const void* dScalePointer = nullptr;
+    void* amaxDPointer = nullptr;
+    const void* epilogueAuxScalePointer = nullptr;
+    void* epilogueAuxAmaxPointer = nullptr;
+    int8_t fastAccum = 0;
 };
 
 struct LtMatrixLayoutState {
@@ -2532,6 +2955,18 @@ cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc, i
         case kLtMatmulDescEpilogue: status = set_attr(desc->epilogue, buf, sizeInBytes); break;
         case kLtMatmulDescBiasPointer: status = set_attr(desc->biasPointer, buf, sizeInBytes); break;
         case kLtMatmulDescBiasBatchStride: status = set_attr(desc->biasBatchStride, buf, sizeInBytes); break;
+        case kLtMatmulDescEpilogueAuxPointer: status = set_attr(desc->epilogueAuxPointer, buf, sizeInBytes); break;
+        case kLtMatmulDescEpilogueAuxLd: status = set_attr(desc->epilogueAuxLd, buf, sizeInBytes); break;
+        case kLtMatmulDescEpilogueAuxBatchStride: status = set_attr(desc->epilogueAuxBatchStride, buf, sizeInBytes); break;
+        case kLtMatmulDescAScalePointer: status = set_attr(desc->aScalePointer, buf, sizeInBytes); break;
+        case kLtMatmulDescBScalePointer: status = set_attr(desc->bScalePointer, buf, sizeInBytes); break;
+        case kLtMatmulDescCScalePointer: status = set_attr(desc->cScalePointer, buf, sizeInBytes); break;
+        case kLtMatmulDescDScalePointer: status = set_attr(desc->dScalePointer, buf, sizeInBytes); break;
+        case kLtMatmulDescAmaxDPointer: status = set_attr(desc->amaxDPointer, buf, sizeInBytes); break;
+        case kLtMatmulDescEpilogueAuxDataType: status = set_attr(desc->epilogueAuxDataType, buf, sizeInBytes); break;
+        case kLtMatmulDescEpilogueAuxScalePointer: status = set_attr(desc->epilogueAuxScalePointer, buf, sizeInBytes); break;
+        case kLtMatmulDescEpilogueAuxAmaxPointer: status = set_attr(desc->epilogueAuxAmaxPointer, buf, sizeInBytes); break;
+        case kLtMatmulDescFastAccum: status = set_attr(desc->fastAccum, buf, sizeInBytes); break;
         case kLtMatmulDescBiasDataType: status = set_attr(desc->biasDataType, buf, sizeInBytes); break;
         default: break;
     }
@@ -2571,6 +3006,30 @@ cublasStatus_t cublasLtMatmulDescGetAttribute(cublasLtMatmulDesc_t matmulDesc, i
             return get_attr(desc->biasPointer, buf, sizeInBytes, sizeWritten);
         case kLtMatmulDescBiasBatchStride:
             return get_attr(desc->biasBatchStride, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescEpilogueAuxPointer:
+            return get_attr(desc->epilogueAuxPointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescEpilogueAuxLd:
+            return get_attr(desc->epilogueAuxLd, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescEpilogueAuxBatchStride:
+            return get_attr(desc->epilogueAuxBatchStride, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescAScalePointer:
+            return get_attr(desc->aScalePointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescBScalePointer:
+            return get_attr(desc->bScalePointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescCScalePointer:
+            return get_attr(desc->cScalePointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescDScalePointer:
+            return get_attr(desc->dScalePointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescAmaxDPointer:
+            return get_attr(desc->amaxDPointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescEpilogueAuxDataType:
+            return get_attr(desc->epilogueAuxDataType, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescEpilogueAuxScalePointer:
+            return get_attr(desc->epilogueAuxScalePointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescEpilogueAuxAmaxPointer:
+            return get_attr(desc->epilogueAuxAmaxPointer, buf, sizeInBytes, sizeWritten);
+        case kLtMatmulDescFastAccum:
+            return get_attr(desc->fastAccum, buf, sizeInBytes, sizeWritten);
         case kLtMatmulDescBiasDataType:
             return get_attr(desc->biasDataType, buf, sizeInBytes, sizeWritten);
         default:
@@ -2806,6 +3265,18 @@ cublasStatus_t cublasLtMatmul(
         if (compat != CUBLAS_STATUS_SUCCESS) {
             return compat;
         }
+        if (b_layout.type != a_layout.type) {
+            compat = check_device_dtype_compat(b_layout.type, "cublasLtMatmul");
+            if (compat != CUBLAS_STATUS_SUCCESS) {
+                return compat;
+            }
+        }
+        if (d_layout.type != a_layout.type && d_layout.type != b_layout.type) {
+            compat = check_device_dtype_compat(d_layout.type, "cublasLtMatmul");
+            if (compat != CUBLAS_STATUS_SUCCESS) {
+                return compat;
+            }
+        }
     }
 
     // cuBLASLt only supports the identity transform of C, even in permissive mode.
@@ -2863,6 +3334,10 @@ cublasStatus_t cublasLtMatmul(
         case kLtEpilogueRelu | kLtEpilogueBias:
         case kLtEpilogueGelu:
         case kLtEpilogueGelu | kLtEpilogueBias:
+        case kLtEpilogueReluAux:
+        case kLtEpilogueReluAuxBias:
+        case kLtEpilogueGeluAux:
+        case kLtEpilogueGeluAuxBias:
             break;
         default:
             if (fake_gpu::record_unsupported_api("cublasLtMatmul", "unsupported_epilogue")) {
@@ -2874,6 +3349,19 @@ cublasStatus_t cublasLtMatmul(
 
     const double a = read_scalar_typed(alpha, desc.scaleType);
     const double b = read_scalar_typed(beta, desc.scaleType);
+
+    // Optional tensor scale factors (FP8/scaled GEMM; float32 by default, double for 64F compute).
+    const int tensor_scale_type =
+        (desc.computeType == CUBLAS_COMPUTE_64F || desc.computeType == CUBLAS_COMPUTE_64F_PEDANTIC ||
+         desc.computeType == CUDA_R_64F)
+            ? CUDA_R_64F
+            : CUDA_R_32F;
+    const double a_scale = desc.aScalePointer ? read_scalar_typed(desc.aScalePointer, tensor_scale_type) : 1.0;
+    const double b_scale = desc.bScalePointer ? read_scalar_typed(desc.bScalePointer, tensor_scale_type) : 1.0;
+    const double c_scale = desc.cScalePointer ? read_scalar_typed(desc.cScalePointer, tensor_scale_type) : 1.0;
+    const double d_scale = desc.dScalePointer ? read_scalar_typed(desc.dScalePointer, tensor_scale_type) : 1.0;
+    const double aux_scale =
+        desc.epilogueAuxScalePointer ? read_scalar_typed(desc.epilogueAuxScalePointer, tensor_scale_type) : 1.0;
 
     const cublasOperation_t transa = static_cast<cublasOperation_t>(desc.transa);
     const cublasOperation_t transb = static_cast<cublasOperation_t>(desc.transb);
@@ -2918,9 +3406,42 @@ cublasStatus_t cublasLtMatmul(
     const bool do_bias = (epilogue & kLtEpilogueBias) != 0;
     const bool do_relu = (epilogue & kLtEpilogueRelu) != 0;
     const bool do_gelu = (epilogue & kLtEpilogueGelu) != 0;
+    const bool do_aux = (epilogue & kLtEpilogueAuxBit) != 0;
     const int biasType = (desc.biasDataType != -1) ? desc.biasDataType : d_layout.type;
     if (do_bias && (!desc.biasPointer || !is_supported_gemm_datatype(biasType))) {
         return CUBLAS_STATUS_INVALID_VALUE;
+    }
+
+    const bool write_aux = do_aux && (desc.epilogueAuxPointer != nullptr);
+    const int auxType = (desc.epilogueAuxDataType != -1) ? desc.epilogueAuxDataType : d_layout.type;
+    int64_t aux_ld = 0;
+    int64_t aux_batch_stride = 0;
+    if (write_aux) {
+        const uint64_t min_aux_ld = (d_layout.order == kLtOrderRow) ? d_layout.cols : d_layout.rows;
+        if (desc.epilogueAuxLd < 0 ||
+            (desc.epilogueAuxLd > 0 && static_cast<uint64_t>(desc.epilogueAuxLd) < min_aux_ld)) {
+            return CUBLAS_STATUS_INVALID_VALUE;
+        }
+        if (do_gelu) {
+            if (!is_supported_gemm_datatype(auxType)) {
+                return CUBLAS_STATUS_INVALID_VALUE;
+            }
+            aux_ld = (desc.epilogueAuxLd > 0) ? desc.epilogueAuxLd : d_layout.ld;
+        } else if (do_relu) {
+            // ReLU aux bitmask leading dimension is in bits (padded to 32-bit word boundary if unset).
+            aux_ld = (desc.epilogueAuxLd > 0)
+                         ? desc.epilogueAuxLd
+                         : static_cast<int64_t>(((min_aux_ld + 31ull) / 32ull) * 32ull);
+        }
+        if (batchCount > 1) {
+            if (desc.epilogueAuxBatchStride != 0) {
+                aux_batch_stride = desc.epilogueAuxBatchStride;
+            } else if (d_layout.order == kLtOrderRow) {
+                aux_batch_stride = aux_ld * static_cast<int64_t>(d_layout.rows);
+            } else {
+                aux_batch_stride = aux_ld * static_cast<int64_t>(d_layout.cols);
+            }
+        }
     }
 
     const size_t a_required = (lt_index(a_layout, a_layout.rows - 1, a_layout.cols - 1) + 1) * a_elem_size;
@@ -2952,16 +3473,27 @@ cublasStatus_t cublasLtMatmul(
         return CUBLAS_STATUS_SUCCESS;
     }
 
+    double d_amax = 0.0;
+    double aux_amax = 0.0;
+    const size_t aux_elem_size = getDataTypeSize(auxType);
+
     for (int batch = 0; batch < batchCount; ++batch) {
         const int64_t a_batch = (a_layout.batchCount == 1) ? 0 : strideA * batch;
         const int64_t b_batch = (b_layout.batchCount == 1) ? 0 : strideB * batch;
         const int64_t c_batch = (c_layout.batchCount == 1) ? 0 : strideC * batch;
         const int64_t d_batch = (d_layout.batchCount == 1) ? 0 : strideD * batch;
+        const int64_t aux_batch = aux_batch_stride * static_cast<int64_t>(batch);
 
         const void* Ab = reinterpret_cast<const char*>(A) + a_batch * static_cast<int64_t>(a_elem_size);
         const void* Bb = reinterpret_cast<const char*>(B) + b_batch * static_cast<int64_t>(b_elem_size);
         const void* Cb = C ? (reinterpret_cast<const char*>(C) + c_batch * static_cast<int64_t>(c_elem_size)) : nullptr;
         void* Db = reinterpret_cast<char*>(D) + d_batch * static_cast<int64_t>(d_elem_size);
+        void* Auxb = (write_aux && do_gelu)
+                         ? (reinterpret_cast<char*>(desc.epilogueAuxPointer) + aux_batch * static_cast<int64_t>(aux_elem_size))
+                         : nullptr;
+        uint32_t* AuxBits = (write_aux && do_relu)
+                                ? reinterpret_cast<uint32_t*>(desc.epilogueAuxPointer)
+                                : nullptr;
 
         const uint64_t m = d_layout.rows;
         const uint64_t n = d_layout.cols;
@@ -2987,11 +3519,29 @@ cublasStatus_t cublasLtMatmul(
                     const size_t c_idx = lt_index(c_layout, row, col);
                     c_prev = read_elem(Cb, c_layout.type, c_idx);
                 }
-                double out = a * acc + b * c_prev;
+                double out = a * (a_scale * b_scale * acc) + b * (c_scale * c_prev);
 
                 if (do_bias) {
                     const int64_t bias_base = (desc.biasBatchStride != 0) ? desc.biasBatchStride * static_cast<int64_t>(batch) : 0;
                     out += read_elem(desc.biasPointer, biasType, static_cast<size_t>(bias_base + static_cast<int64_t>(row)));
+                }
+                if (write_aux) {
+                    const uint64_t aux_idx = (d_layout.order == kLtOrderRow)
+                                                 ? (row * static_cast<uint64_t>(aux_ld) + col)
+                                                 : (row + col * static_cast<uint64_t>(aux_ld));
+                    if (do_gelu) {
+                        aux_amax = std::max(aux_amax, std::fabs(out));
+                        write_elem(Auxb, auxType, static_cast<size_t>(aux_idx), out * aux_scale);
+                    } else if (do_relu) {
+                        const uint64_t total_bit_idx = static_cast<uint64_t>(aux_batch) + aux_idx;
+                        const size_t word_idx = static_cast<size_t>(total_bit_idx >> 5);
+                        const uint32_t bit_mask = 1u << static_cast<uint32_t>(total_bit_idx & 31u);
+                        if (out > 0.0) {
+                            AuxBits[word_idx] |= bit_mask;
+                        } else {
+                            AuxBits[word_idx] &= ~bit_mask;
+                        }
+                    }
                 }
                 if (do_relu) {
                     out = std::max(0.0, out);
@@ -2999,9 +3549,18 @@ cublasStatus_t cublasLtMatmul(
                 if (do_gelu) {
                     out = gelu(out);
                 }
+                d_amax = std::max(d_amax, std::fabs(out));
+                out *= d_scale;
                 write_elem(Db, d_layout.type, out_idx, out);
             }
         }
+    }
+
+    if (desc.amaxDPointer) {
+        write_elem(desc.amaxDPointer, tensor_scale_type, 0, d_amax);
+    }
+    if (write_aux && do_gelu && desc.epilogueAuxAmaxPointer) {
+        write_elem(desc.epilogueAuxAmaxPointer, tensor_scale_type, 0, aux_amax);
     }
 
     FGPU_LOG("[FakeCUBLASLt] cublasLtMatmul computed on CPU (epilogue=%u)\n", epilogue);

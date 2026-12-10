@@ -142,6 +142,8 @@ _DISPATCH_MEMORY_TRACKING = (
 )
 
 _saved_tensor_device: ContextVar[int | None] = ContextVar("fakegpu_saved_tensor_device", default=None)
+_ACTIVE_GRAPH_CAPTURE: ContextVar[Any] = ContextVar("fakegpu_active_graph_capture", default=None)
+_REPLAYING_GRAPH: ContextVar[bool] = ContextVar("fakegpu_replaying_graph", default=False)
 
 
 def _dump_terminal_summary() -> None:
@@ -242,6 +244,37 @@ def _set_tracked_data_ptr(tensor: Any, data_ptr: int) -> None:
         pass
 
 
+_TRACKED_STORAGE_RECORDS: dict[tuple[int, int], tuple[Any, int, Any, object]] = {}
+
+
+def _evict_stale_storage_record(tracker: Any, dp: int) -> bool:
+    """Release a tracked allocation if its backing CPU storage was freed/resized."""
+    key = (id(tracker), int(dp))
+    entry = _TRACKED_STORAGE_RECORDS.get(key)
+    if entry is None:
+        return False
+    old_ref, old_nbytes, old_finalizer, _token = entry
+    old_storage = old_ref()
+    stale = old_storage is None
+    if not stale:
+        try:
+            stale = (
+                int(old_storage.data_ptr()) != int(dp)
+                or int(old_storage.nbytes()) != int(old_nbytes)
+            )
+        except Exception:
+            stale = True
+    if not stale:
+        return False
+    try:
+        old_finalizer.detach()
+    except Exception:
+        pass
+    _TRACKED_STORAGE_RECORDS.pop(key, None)
+    tracker.release(int(dp))
+    return True
+
+
 def _register_tensor_for_memory_tracking(
     tensor: Any,
     device_index: int,
@@ -260,7 +293,11 @@ def _register_tensor_for_memory_tracking(
     # suppressing errors raised later by the actual tracker (notably OOM).
     try:
         if storage_info is None:
-            storage = tensor.untyped_storage()
+            # Query storage from the underlying CPU tensor when available so we
+            # do not dispatch through FakeCudaTensor.__torch_function__ (which
+            # would record internal bookkeeping calls during CUDAGraph capture).
+            raw_for_storage = getattr(tensor, "raw_data", tensor)
+            storage = raw_for_storage.untyped_storage()
             dp = int(storage.data_ptr())
             nbytes = int(storage.nbytes())
         else:
@@ -276,14 +313,16 @@ def _register_tensor_for_memory_tracking(
 
     # A malformed PYTORCH_CUDA_ALLOC_CONF fails every CUDA allocation; torch
     # 2.10+ raises it as ValueError, which the guard below would swallow.
-    _memory_tracker.check_initialized()
+    tracker = _memory_tracker
+    tracker.check_initialized()
     try:
         _set_tracked_data_ptr(tensor, int(dp))
-        if _memory_tracker.has_allocation(int(dp)):
-            return False
+        if tracker.has_allocation(int(dp)):
+            if not _evict_stale_storage_record(tracker, int(dp)):
+                return False
         allocation_metadata = _tensor_allocation_metadata(tensor)
         allocation_metadata.update(metadata or {})
-        did_allocate = _memory_tracker.allocate(
+        did_allocate = tracker.allocate(
             dp,
             nbytes,
             device_index,
@@ -297,8 +336,28 @@ def _register_tensor_for_memory_tracking(
         # views can share one storage.  The callback is bound to the tracker
         # that owns this allocation: a later patch() call installs a fresh
         # _DeviceMemoryTracker, and stale finalizers must not release into it.
-        # Only add weakref if not already tracked (avoid double-counting)
-        weakref.finalize(storage, _memory_tracker.release, int(dp))
+        # Only add weakref if not already tracked (avoid double-counting).
+        key = (id(tracker), int(dp))
+        token = object()
+
+        def _release_storage(
+            _tracker: Any = tracker,
+            _key: tuple[int, int] = key,
+            _dp: int = int(dp),
+            _token: object = token,
+        ) -> None:
+            current = _TRACKED_STORAGE_RECORDS.get(_key)
+            if current is not None and current[3] is _token:
+                _TRACKED_STORAGE_RECORDS.pop(_key, None)
+            _tracker.release(_dp)
+
+        finalizer = weakref.finalize(storage, _release_storage)
+        _TRACKED_STORAGE_RECORDS[key] = (
+            weakref.ref(storage),
+            int(nbytes),
+            finalizer,
+            token,
+        )
         return True
     except (MemoryError, RuntimeError):
         raise  # Preserve simulated OOM and other tracker errors.
@@ -387,9 +446,70 @@ def _infer_tensor_memory_category(tensor: Any, raw: Any) -> str:
     return "tensor"
 
 
+def _unwrap_dtensor_local(tensor: Any) -> Any:
+    """Return a DTensor's underlying local tensor when present, else ``tensor``."""
+    local = getattr(tensor, "_local_tensor", None)
+    if local is not None and local is not tensor:
+        return local
+    return tensor
+
+
+def _simulated_cuda_device_index(tensor: Any) -> int | None:
+    """Return the simulated CUDA device ordinal for a tensor or DTensor, if any."""
+    upstream = _upstream_mod
+    if upstream is None:
+        return None
+    fake_cls = upstream.FakeCudaTensor
+    target = _unwrap_dtensor_local(tensor)
+    if isinstance(target, fake_cls):
+        return int(target.device_index)
+    mesh = getattr(tensor, "device_mesh", None)
+    if mesh is not None and getattr(mesh, "device_type", None) == "cuda":
+        return int(upstream._CURRENT_DEVICE)
+    return None
+
+
+def _ensure_tensor_tracked_and_categorized(
+    tensor: Any,
+    category: str,
+    *,
+    source: str | None = None,
+    fallback_device: int | None = None,
+) -> None:
+    """Ensure a simulated-CUDA tensor (or DTensor local shard) is tracked and categorized."""
+    tracker = _memory_tracker
+    if tracker is None or _is_fake_tensor(tensor):
+        return
+    upstream = _upstream_mod
+    fake_cls = upstream.FakeCudaTensor if upstream is not None else ()
+    local = _unwrap_dtensor_local(tensor)
+    is_dtensor = local is not tensor
+    device_index = _simulated_cuda_device_index(tensor)
+    if device_index is None and is_dtensor and fallback_device is not None:
+        device_index = int(fallback_device)
+
+    target = local if is_dtensor else tensor
+    if device_index is not None and (isinstance(target, fake_cls) or is_dtensor):
+        dp = _tensor_storage_pointer(target)
+        if dp is None or not tracker.has_allocation(int(dp)):
+            meta: dict[str, Any] = {"category": category}
+            if source:
+                meta["source"] = source
+            _register_tensor_for_memory_tracking(
+                target,
+                int(device_index),
+                metadata=meta,
+            )
+    _mark_tensor_memory_category(target, category)
+
+
 def _mark_tensor_memory_category(tensor: Any, category: str) -> None:
     tracker = _memory_tracker
     if tracker is None or _is_fake_tensor(tensor):
+        return
+    local = _unwrap_dtensor_local(tensor)
+    if local is not tensor:
+        _mark_tensor_memory_category(local, category)
         return
     dp = getattr(tensor, "_fakegpu_memory_data_ptr", None)
     if dp is not None:
@@ -519,10 +639,22 @@ def _install_upstream_dispatch_memory_tracking(upstream: Any) -> None:
                 result = func(*cpu_args, **cpu_kwargs)
         finally:
             _saved_tensor_device.reset(token)
-        return upstream._tree_map(
+        wrapped = upstream._tree_map(
             lambda obj: upstream._wrap_function_result(obj, device_index),
             result,
         )
+        capture = _ACTIVE_GRAPH_CAPTURE.get()
+        if capture is not None and not _REPLAYING_GRAPH.get():
+            # Skip pure non-tensor descriptor reads (e.g. .dtype, .shape,
+            # .requires_grad) so graph capture does not retain dead tensors or
+            # replay metadata queries.
+            is_non_tensor_getter = (
+                getattr(func, "__name__", None) == "__get__"
+                and not any(True for _ in _iter_tensors(wrapped))
+            )
+            if not is_non_tensor_getter:
+                capture._record_op(func, args, call_kwargs, wrapped, device_index)
+        return wrapped
 
     upstream.FakeCudaTensor.__torch_function__ = _tracked_torch_function
     _reset_dispatch_tracking_stats(enabled=_DISPATCH_MEMORY_TRACKING)
@@ -774,12 +906,36 @@ def _install_optimizer_state_category_patch(torch_mod: Any) -> None:
 
 def _mark_optimizer_state_tensors(optimizer: Any) -> None:
     try:
-        states = optimizer.state.values()
+        items = list(optimizer.state.items())
     except Exception:
         return
-    for state in states:
+    for param, state in items:
+        param_device = _simulated_cuda_device_index(param)
+        if param_device is not None:
+            _ensure_tensor_tracked_and_categorized(
+                param,
+                "parameter",
+                source="optimizer_param",
+                fallback_device=param_device,
+            )
+            try:
+                grad = param.grad
+            except Exception:
+                grad = None
+            if grad is not None:
+                _ensure_tensor_tracked_and_categorized(
+                    grad,
+                    "gradient",
+                    source="optimizer_grad",
+                    fallback_device=param_device,
+                )
         for tensor in _iter_tensors(state):
-            _mark_tensor_memory_category(tensor, "optimizer_state")
+            _ensure_tensor_tracked_and_categorized(
+                tensor,
+                "optimizer_state",
+                source="optimizer_state",
+                fallback_device=param_device,
+            )
 
 
 def _mark_module_memory_categories(module: Any) -> None:
@@ -2636,6 +2792,7 @@ def _memory_api_tracker() -> _DeviceMemoryTracker:
 
 
 def _tensor_storage_pointer(tensor: Any) -> int | None:
+    tensor = _unwrap_dtensor_local(tensor)
     dp = getattr(tensor, "_fakegpu_memory_data_ptr", None)
     if dp is not None:
         return int(dp)
@@ -2814,6 +2971,786 @@ def _install_tracked_memory_api(torch_mod: Any) -> None:
 
     torch_mod.cuda.init = _init
 
+    _install_fake_cuda_graphs_and_pools(torch_mod, upstream)
+
+
+_GRAPH_POOL_REFS: dict[int, int] = {}
+_NCCL_BUFFER_ALLOCS: dict[Any, tuple[_DeviceMemoryTracker, int]] = {}
+
+
+def _install_fake_cuda_graphs_and_pools(torch_mod: Any, upstream: Any) -> None:
+    """Install FakeCUDA ``MemPool``, ``use_mem_pool``, ``CUDAGraph`` and ``graph``.
+
+    Backed by ``_DeviceMemoryTracker`` private pools so graph-captured
+    allocations remain pinned until ``CUDAGraph.reset()`` (or teardown), and
+    ``replay()`` re-executes recorded ops into the captured static outputs
+    in-place without re-recording.
+    """
+
+    def _stream_is_capturing(stream: Any) -> bool:
+        capture = _ACTIVE_GRAPH_CAPTURE.get()
+        if capture is None:
+            return False
+        cap_stream = getattr(capture, "_capture_stream", None)
+        if cap_stream is None:
+            return int(getattr(stream, "device_index", -1)) == int(
+                getattr(capture, "_device_index", -2)
+            )
+        return int(getattr(stream, "cuda_stream", -1)) == int(
+            getattr(cap_stream, "cuda_stream", -2)
+        ) and int(getattr(stream, "device_index", -1)) == int(
+            getattr(cap_stream, "device_index", -2)
+        )
+
+    def _is_current_stream_capturing() -> bool:
+        capture = _ACTIVE_GRAPH_CAPTURE.get()
+        if capture is None:
+            return False
+        try:
+            current = torch_mod.cuda.current_stream()
+        except Exception:
+            return True
+        return _stream_is_capturing(current)
+
+    def _normalize_pool_handle(pool: Any) -> tuple[tuple[int, int], int]:
+        if hasattr(pool, "_pool_id"):
+            pid = int(pool._pool_id)
+            handle = getattr(pool, "id", (0, pid))
+            return (int(handle[0]), int(handle[1])), pid
+        if hasattr(pool, "id"):
+            raw_id = pool.id
+            if isinstance(raw_id, tuple) and len(raw_id) == 2:
+                return (int(raw_id[0]), int(raw_id[1])), int(raw_id[1])
+            return (0, int(raw_id)), int(raw_id)
+        if isinstance(pool, tuple) and len(pool) == 2:
+            return (int(pool[0]), int(pool[1])), int(pool[1])
+        pid = int(pool)
+        return (0, pid), pid
+
+    class _FakeMemPool:
+        """FakeCUDA ``torch.cuda.MemPool`` backed by ``_DeviceMemoryTracker``."""
+
+        def __init__(
+            self,
+            allocator: Any = None,
+            use_on_oom: bool = False,
+            *args: Any,
+            **kwargs: Any,
+        ) -> None:
+            del args
+            pin_allocations = bool(kwargs.pop("pin_allocations", False))
+            tracker = _memory_api_tracker()
+            self._tracker: _DeviceMemoryTracker | None = tracker
+            self._pool_id: int = tracker.create_pool(
+                pin_allocations=pin_allocations
+            )
+            self._allocator = allocator
+            self._use_on_oom = bool(use_on_oom)
+            self._use_count = 1
+            self._released = False
+
+        @property
+        def id(self) -> tuple[int, int]:
+            return (0, self._pool_id)
+
+        @property
+        def allocator(self) -> Any:
+            return self._allocator
+
+        def use_count(self) -> int:
+            return int(self._use_count)
+
+        def snapshot(self) -> Any:
+            return torch_mod.cuda.memory_snapshot(self.id)
+
+        def stats(self) -> dict[str, int]:
+            if self._tracker is None:
+                return {}
+            return self._tracker.pool_stats(self._pool_id)
+
+        def __del__(self) -> None:
+            if self._released:
+                return
+            self._released = True
+            tracker = self._tracker
+            self._tracker = None
+            if tracker is not None:
+                try:
+                    tracker.release_pool(self._pool_id)
+                except Exception:
+                    pass
+
+    @contextmanager
+    def _use_mem_pool(pool: Any, device: Any = None):
+        if device is None:
+            device_index = int(torch_mod.cuda.current_device())
+        else:
+            device_index = _checked_ordinal(
+                _cuda_device_index(device, optional=True)
+            )
+        _, pool_id = _normalize_pool_handle(pool)
+        tracker = getattr(pool, "_tracker", None) or _memory_api_tracker()
+        if isinstance(pool, _FakeMemPool):
+            pool._use_count += 1
+        tracker.enter_pool(device_index, pool_id)
+        try:
+            yield
+        finally:
+            tracker.exit_pool(device_index, pool_id)
+            if isinstance(pool, _FakeMemPool):
+                pool._use_count = max(1, pool._use_count - 1)
+
+    def _graph_pool_handle() -> tuple[int, int]:
+        pool_id = _memory_api_tracker().create_pool(pin_allocations=True)
+        return (0, int(pool_id))
+
+    def _copy_replay_output(target: Any, fresh: Any) -> None:
+        if isinstance(target, torch_mod.Tensor) and isinstance(
+            fresh, torch_mod.Tensor
+        ):
+            dst = upstream.unwrap_tensor(target)
+            src = upstream.unwrap_tensor(fresh)
+            if dst is src:
+                return
+            try:
+                if (
+                    dst.untyped_storage().data_ptr()
+                    == src.untyped_storage().data_ptr()
+                    and dst.storage_offset() == src.storage_offset()
+                    and dst.shape == src.shape
+                    and dst.stride() == src.stride()
+                ):
+                    return
+            except Exception:
+                pass
+            if dst.shape == src.shape and dst.dtype == src.dtype:
+                try:
+                    dst.copy_(src)
+                except RuntimeError:
+                    # Views with overlapping/0-stride (e.g. expand) already reflect
+                    # updated base storage and cannot be copy_ targets.
+                    pass
+            return
+        if isinstance(target, (tuple, list)) and isinstance(
+            fresh, (tuple, list)
+        ):
+            for target_item, fresh_item in zip(target, fresh):
+                _copy_replay_output(target_item, fresh_item)
+            return
+        if isinstance(target, dict) and isinstance(fresh, dict):
+            for key in target:
+                if key in fresh:
+                    _copy_replay_output(target[key], fresh[key])
+            return
+        if (
+            dataclasses.is_dataclass(target)
+            and not isinstance(target, type)
+            and type(target) is type(fresh)
+        ):
+            for field in dataclasses.fields(target):
+                _copy_replay_output(
+                    getattr(target, field.name), getattr(fresh, field.name)
+                )
+
+    class _FakeCUDAGraph:
+        """FakeCUDA ``torch.cuda.CUDAGraph`` with pinned-pool capture and replay."""
+
+        def __init__(self, keep_graph: bool = False) -> None:
+            self._keep_graph = bool(keep_graph)
+            self._pool_handle: tuple[int, int] | None = None
+            self._pool_id: int | None = None
+            self._tracker: _DeviceMemoryTracker | None = None
+            self._device_index: int = 0
+            self._capture_stream: Any = None
+            self._capturing: bool = False
+            self._captured: bool = False
+            self._capture_token: Any = None
+            self._recorded_ops: list[
+                tuple[Any, tuple[Any, ...], dict[str, Any], Any, int]
+            ] = []
+            self._registered_generators: list[Any] = []
+            self._debug_mode: bool = False
+
+        def capture_begin(
+            self,
+            pool: Any = None,
+            capture_error_mode: str = "global",
+        ) -> None:
+            del capture_error_mode
+            if self._capturing:
+                raise RuntimeError("CUDAGraph is already capturing.")
+            if self._captured:
+                self.reset()
+            upstream._lazy_init()
+            tracker = _memory_api_tracker()
+            self._tracker = tracker
+            self._capture_stream = torch_mod.cuda.current_stream()
+            self._device_index = int(self._capture_stream.device_index)
+            if pool is None:
+                pool_id = tracker.create_pool(pin_allocations=True)
+                self._pool_handle = (0, int(pool_id))
+                self._pool_id = int(pool_id)
+            else:
+                handle, pool_id = _normalize_pool_handle(pool)
+                self._pool_handle = handle
+                self._pool_id = int(pool_id)
+            _GRAPH_POOL_REFS[self._pool_id] = (
+                _GRAPH_POOL_REFS.get(self._pool_id, 0) + 1
+            )
+            tracker.enter_pool(
+                self._device_index, self._pool_id, pin_allocations=True
+            )
+            self._recorded_ops = []
+            self._capturing = True
+            self._capture_token = _ACTIVE_GRAPH_CAPTURE.set(self)
+
+        def _record_op(
+            self,
+            func: Any,
+            args: tuple[Any, ...],
+            call_kwargs: dict[str, Any],
+            wrapped: Any,
+            device_index: int,
+        ) -> None:
+            self._recorded_ops.append(
+                (func, args, dict(call_kwargs), wrapped, int(device_index))
+            )
+
+        def capture_end(self) -> None:
+            if not self._capturing:
+                raise RuntimeError("CUDAGraph is not currently capturing.")
+            self._capturing = False
+            self._captured = True
+            if self._capture_token is not None:
+                _ACTIVE_GRAPH_CAPTURE.reset(self._capture_token)
+                self._capture_token = None
+            if self._tracker is not None and self._pool_id is not None:
+                self._tracker.exit_pool(self._device_index, self._pool_id)
+
+        def instantiate(self) -> None:
+            return None
+
+        def replay(self) -> None:
+            if self._capturing:
+                raise RuntimeError("Cannot replay a CUDAGraph while capturing.")
+            if not self._captured:
+                raise RuntimeError("CUDAGraph has not been captured.")
+            token = _REPLAYING_GRAPH.set(True)
+            try:
+                with torch_mod.no_grad():
+                    for (
+                        func,
+                        args,
+                        call_kwargs,
+                        captured_out,
+                        _dev_idx,
+                    ) in self._recorded_ops:
+                        cpu_args = upstream._tree_map(
+                            upstream.unwrap_tensor, args
+                        )
+                        cpu_kwargs = upstream._tree_map(
+                            upstream.unwrap_tensor, call_kwargs
+                        )
+                        fresh = func(*cpu_args, **cpu_kwargs)
+                        _copy_replay_output(captured_out, fresh)
+            finally:
+                _REPLAYING_GRAPH.reset(token)
+
+        def pool(self) -> tuple[int, int]:
+            if self._pool_handle is None:
+                return (0, 0)
+            return self._pool_handle
+
+        def reset(self) -> None:
+            if self._capturing:
+                self._capturing = False
+                if self._capture_token is not None:
+                    try:
+                        _ACTIVE_GRAPH_CAPTURE.reset(self._capture_token)
+                    except Exception:
+                        pass
+                    self._capture_token = None
+                if self._tracker is not None and self._pool_id is not None:
+                    self._tracker.exit_pool(self._device_index, self._pool_id)
+            self._recorded_ops.clear()
+            self._captured = False
+            self._capture_stream = None
+            pool_id = self._pool_id
+            tracker = self._tracker
+            self._pool_id = None
+            self._pool_handle = None
+            self._tracker = None
+            if pool_id is not None:
+                remaining = _GRAPH_POOL_REFS.get(pool_id, 0) - 1
+                if remaining <= 0:
+                    _GRAPH_POOL_REFS.pop(pool_id, None)
+                    if tracker is not None:
+                        tracker.release_pool(pool_id)
+                else:
+                    _GRAPH_POOL_REFS[pool_id] = remaining
+
+        def enable_debug_mode(self) -> None:
+            self._debug_mode = True
+
+        def debug_dump(self, debug_path: str) -> None:
+            if not debug_path:
+                return
+            lines = ["digraph FakeCUDAGraph {"]
+            for idx, (func, _args, _kwargs, _out, _dev) in enumerate(
+                self._recorded_ops
+            ):
+                label = getattr(func, "__name__", str(func)).replace('"', "'")
+                lines.append(f'  n{idx} [label="{idx}: {label}"];')
+                if idx > 0:
+                    lines.append(f"  n{idx - 1} -> n{idx};")
+            lines.append("}")
+            with open(debug_path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(lines) + "\n")
+
+        def register_generator_state(self, generator: Any) -> None:
+            self._registered_generators.append(generator)
+
+        def raw_cuda_graph(self) -> int:
+            return id(self) if self._captured else 0
+
+        def raw_cuda_graph_exec(self) -> int:
+            return id(self) if self._captured else 0
+
+        def __del__(self) -> None:
+            try:
+                self.reset()
+            except Exception:
+                pass
+
+    class _FakeGraphContext:
+        """FakeCUDA ``torch.cuda.graph(...)`` context manager."""
+
+        default_capture_stream: Any = None
+
+        def __init__(
+            self,
+            cuda_graph: Any,
+            pool: Any = None,
+            stream: Any = None,
+            capture_error_mode: str = "global",
+        ) -> None:
+            if stream is None:
+                cur_dev = int(torch_mod.cuda.current_device())
+                cached = self.__class__.default_capture_stream
+                if cached is None or int(cached.device_index) != cur_dev:
+                    cached = torch_mod.cuda.Stream(device=cur_dev)
+                    self.__class__.default_capture_stream = cached
+                self.capture_stream = cached
+            else:
+                self.capture_stream = stream
+            self.pool = () if pool is None else (pool,)
+            self.stream_ctx = torch_mod.cuda.stream(self.capture_stream)
+            self.cuda_graph = cuda_graph
+            self.capture_error_mode = capture_error_mode
+
+        def __enter__(self) -> None:
+            torch_mod.cuda.synchronize()
+            torch_mod.cuda.empty_cache()
+            self.stream_ctx.__enter__()
+            try:
+                self.cuda_graph.capture_begin(
+                    *self.pool,
+                    capture_error_mode=self.capture_error_mode,
+                )
+            except Exception:
+                self.stream_ctx.__exit__(None, None, None)
+                raise
+
+        def __exit__(self, *args: object) -> None:
+            try:
+                self.cuda_graph.capture_end()
+            finally:
+                self.stream_ctx.__exit__(*args)
+
+    upstream._FakeStream.is_capturing = _stream_is_capturing
+    torch_mod._C._cuda_isCurrentStreamCapturing = _is_current_stream_capturing
+
+    for namespace in (torch_mod.cuda, torch_mod.cuda.memory):
+        setattr(namespace, "MemPool", _FakeMemPool)
+        setattr(namespace, "use_mem_pool", _use_mem_pool)
+
+    graph_namespaces = [torch_mod.cuda]
+    graphs_mod = getattr(torch_mod.cuda, "graphs", None)
+    if graphs_mod is None:
+        try:
+            graphs_mod = importlib.import_module("torch.cuda.graphs")
+        except Exception:
+            graphs_mod = None
+    if graphs_mod is not None:
+        graph_namespaces.append(graphs_mod)
+        graphs_mod._cuda_isCurrentStreamCapturing = (
+            _is_current_stream_capturing
+        )
+        if hasattr(graphs_mod, "_graph_pool_handle"):
+            graphs_mod._graph_pool_handle = _graph_pool_handle
+
+    for namespace in graph_namespaces:
+        setattr(namespace, "CUDAGraph", _FakeCUDAGraph)
+        setattr(namespace, "graph", _FakeGraphContext)
+        setattr(namespace, "graph_pool_handle", _graph_pool_handle)
+        setattr(
+            namespace,
+            "is_current_stream_capturing",
+            _is_current_stream_capturing,
+        )
+
+
+def _release_synthetic_ptrs(
+    tracker: _DeviceMemoryTracker | None, ptrs: list[int]
+) -> None:
+    if tracker is None:
+        return
+    for ptr in ptrs:
+        try:
+            tracker.release(int(ptr))
+        except Exception:
+            pass
+
+
+def _resolve_nccl_buffer_bytes(world_size: int) -> int:
+    raw = os.environ.get("FAKEGPU_NCCL_BUFFER_BYTES", "").strip()
+    if not raw:
+        return 0
+    if raw.lower() == "auto":
+        return max(1, int(world_size)) * 4 * 1024 * 1024
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _install_distributed_memory_accounting(
+    upstream: Any, torch_mod: Any
+) -> None:
+    """Budget synthetic CUDA memory for DDP gradient buckets and NCCL buffers."""
+
+    fake_ddp_cls = upstream._FakeDistributedDataParallel
+
+    def _release_ddp_buckets(ddp: Any) -> None:
+        finalizer = getattr(ddp, "_fakegpu_bucket_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+            ddp._fakegpu_bucket_finalizer = None
+        ptrs = getattr(ddp, "_fakegpu_bucket_ptrs", None)
+        tracker = getattr(ddp, "_fakegpu_bucket_tracker", None)
+        ddp._fakegpu_bucket_ptrs = []
+        ddp._fakegpu_bucket_tracker = None
+        if ptrs and tracker is not None:
+            _release_synthetic_ptrs(tracker, list(ptrs))
+
+    def _ddp_device_index(ddp: Any) -> int | None:
+        device_ids = getattr(ddp, "device_ids", None)
+        if device_ids:
+            return int(device_ids[0])
+        device = getattr(ddp, "device", None)
+        if device is not None and getattr(device, "type", None) == "cuda":
+            return int(device.index or 0)
+        for param in getattr(ddp, "_trainable", ()):
+            if isinstance(param, upstream.FakeCudaTensor):
+                return int(param.device_index)
+        return None
+
+    def _sync_ddp_bucket_memory(ddp: Any) -> None:
+        _release_ddp_buckets(ddp)
+        if os.environ.get("FAKEGPU_DDP_BUCKET_ACCOUNTING", "1") == "0":
+            return
+        device_index = _ddp_device_index(ddp)
+        if device_index is None:
+            return
+        trainable = getattr(ddp, "_trainable", ())
+        buckets = getattr(ddp, "_buckets", ())
+        if not trainable or not buckets:
+            return
+        tracker = _memory_api_tracker()
+        ptrs: list[int] = []
+        for bucket in buckets:
+            bucket_bytes = 0
+            for idx in bucket:
+                if 0 <= idx < len(trainable):
+                    param = trainable[idx]
+                    bucket_bytes += int(param.numel()) * int(
+                        param.element_size()
+                    )
+            if bucket_bytes <= 0:
+                continue
+            ptr = tracker.allocate_synthetic(
+                bucket_bytes,
+                device_index,
+                category="ddp_bucket",
+                source="ddp_reducer",
+            )
+            if ptr:
+                ptrs.append(int(ptr))
+        ddp._fakegpu_bucket_ptrs = ptrs
+        ddp._fakegpu_bucket_tracker = tracker
+        if ptrs:
+            ddp._fakegpu_bucket_finalizer = weakref.finalize(
+                ddp, _release_synthetic_ptrs, tracker, list(ptrs)
+            )
+
+    orig_init_buckets = fake_ddp_cls._init_buckets
+
+    @functools.wraps(orig_init_buckets)
+    def _tracked_init_buckets(
+        self: Any, module: Any, options: dict[str, Any]
+    ) -> None:
+        orig_init_buckets(self, module, options)
+        _sync_ddp_bucket_memory(self)
+
+    orig_maybe_rebuild = fake_ddp_cls._maybe_rebuild_buckets
+
+    @functools.wraps(orig_maybe_rebuild)
+    def _tracked_maybe_rebuild_buckets(self: Any) -> None:
+        will_rebuild = self._pending_order is not None and self._can_rebuild
+        orig_maybe_rebuild(self)
+        if will_rebuild:
+            _sync_ddp_bucket_memory(self)
+
+    fake_ddp_cls._init_buckets = _tracked_init_buckets
+    fake_ddp_cls._maybe_rebuild_buckets = _tracked_maybe_rebuild_buckets
+
+    # NCCL communicator buffer accounting on init_process_group / destroy_process_group.
+    orig_init_pg = torch_mod.distributed.init_process_group
+    orig_destroy_pg = torch_mod.distributed.destroy_process_group
+
+    def _release_nccl_buffer(key: Any) -> None:
+        entry = _NCCL_BUFFER_ALLOCS.pop(key, None)
+        if entry is not None:
+            tracker, ptr = entry
+            _release_synthetic_ptrs(tracker, [ptr])
+
+    @functools.wraps(orig_init_pg)
+    def _tracked_init_process_group(*args: Any, **kwargs: Any) -> Any:
+        result = orig_init_pg(*args, **kwargs)
+        if upstream._backend_for(None, "cuda") == "nccl":
+            world_size = upstream._dist_get_world_size()
+            nbytes = _resolve_nccl_buffer_bytes(world_size)
+            if nbytes > 0:
+                device_id = kwargs.get("device_id")
+                if device_id is None and len(args) >= 9:
+                    device_id = args[8]
+                device_index = (
+                    _normalize_device_index(device_id)
+                    if device_id is not None
+                    else int(upstream._CURRENT_DEVICE)
+                )
+                _release_nccl_buffer("__world__")
+                tracker = _memory_api_tracker()
+                ptr = tracker.allocate_synthetic(
+                    nbytes,
+                    device_index,
+                    category="nccl_buffer",
+                    source="nccl_comm",
+                )
+                if ptr:
+                    _NCCL_BUFFER_ALLOCS["__world__"] = (tracker, int(ptr))
+        return result
+
+    @functools.wraps(orig_destroy_pg)
+    def _tracked_destroy_process_group(group: Any = None) -> Any:
+        world = torch_mod.distributed.GroupMember.WORLD
+        destroying_world = group is None or group is world
+        result = orig_destroy_pg(group)
+        if destroying_world:
+            for key in list(_NCCL_BUFFER_ALLOCS.keys()):
+                _release_nccl_buffer(key)
+        else:
+            _release_nccl_buffer(id(group))
+        return result
+
+    torch_mod.distributed.init_process_group = _tracked_init_process_group
+    torch_mod.distributed.destroy_process_group = _tracked_destroy_process_group
+    upstream._dist_init_process_group = _tracked_init_process_group
+    upstream._dist_destroy_process_group = _tracked_destroy_process_group
+
+
+def _install_fsdp2_dtensor_memory_tracking(
+    upstream: Any, torch_mod: Any
+) -> None:
+    """Fix FSDP2 DTensor device reporting and sharded param/optimizer accounting."""
+
+    fake_cls = upstream.FakeCudaTensor
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:
+        try:
+            from torch.distributed._tensor import DTensor
+        except ImportError:
+            DTensor = None
+
+    if DTensor is not None and not getattr(
+        DTensor, "_fakegpu_device_patched", False
+    ):
+        orig_device = torch_mod.Tensor.device
+        orig_is_cuda = torch_mod.Tensor.is_cuda
+        orig_get_device = torch_mod.Tensor.get_device
+
+        def _dtensor_device(self: Any) -> Any:
+            local = getattr(self, "_local_tensor", None)
+            if isinstance(local, fake_cls):
+                return local.device
+            return orig_device.__get__(self, type(self))
+
+        def _dtensor_is_cuda(self: Any) -> bool:
+            local = getattr(self, "_local_tensor", None)
+            if isinstance(local, fake_cls):
+                return True
+            return bool(orig_is_cuda.__get__(self, type(self)))
+
+        def _dtensor_get_device(self: Any) -> int:
+            local = getattr(self, "_local_tensor", None)
+            if isinstance(local, fake_cls):
+                return int(local.device_index)
+            return int(orig_get_device(self))
+
+        DTensor.device = property(_dtensor_device)
+        DTensor.is_cuda = property(_dtensor_is_cuda)
+        DTensor.get_device = _dtensor_get_device
+        DTensor._fakegpu_device_patched = True
+
+    def _mark_sharded_module(module: Any) -> None:
+        if isinstance(module, (list, tuple)):
+            for item in module:
+                _mark_sharded_module(item)
+            return
+        if not isinstance(module, torch_mod.nn.Module):
+            return
+        for param in module.parameters():
+            _ensure_tensor_tracked_and_categorized(
+                param,
+                "parameter",
+                source="fsdp2_fully_shard",
+            )
+        for buf in module.buffers():
+            _ensure_tensor_tracked_and_categorized(
+                buf,
+                "buffer",
+                source="fsdp2_fully_shard",
+            )
+
+    def _wrap_fully_shard(original: Any) -> Any:
+        if getattr(original, "__fakegpu_mem_patched__", False):
+            return original
+
+        @functools.wraps(original)
+        def _tracked_fully_shard(module: Any, *args: Any, **kwargs: Any) -> Any:
+            result = original(module, *args, **kwargs)
+            _mark_sharded_module(result if result is not None else module)
+            return result
+
+        _tracked_fully_shard.__fakegpu_mem_patched__ = True
+        return _tracked_fully_shard
+
+    for mod_name in (
+        "torch.distributed.fsdp",
+        "torch.distributed.fsdp._fully_shard",
+        "torch.distributed.fsdp._fully_shard._fully_shard",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        fn = getattr(mod, "fully_shard", None)
+        if callable(fn):
+            setattr(mod, "fully_shard", _wrap_fully_shard(fn))
+
+    # Preserve ``FakeCudaTensor.raw_data`` identity across ``set_()`` so FSDP1's
+    # FlatParameter keeps a single autograd leaf / AccumulateGrad node across
+    # unshard -> reshard -> pre-backward -> backward.
+    def _inplace_set_(
+        self: Any,
+        source: Any,
+        storage_offset: int = 0,
+        size: Any = None,
+        stride: Any = None,
+    ) -> Any:
+        raw_source = upstream.unwrap_tensor(source)
+        raw_self = getattr(self, "raw_data", None)
+        with torch_mod.no_grad():
+            if size is None and stride is None and storage_offset == 0:
+                torch_mod.Tensor.set_(self, raw_source)
+                if raw_self is not None:
+                    torch_mod.Tensor.set_(raw_self, raw_source)
+            else:
+                if size is None:
+                    size = tuple(raw_source.shape)
+                if stride is None:
+                    stride = tuple(raw_source.stride())
+                torch_mod.Tensor.set_(
+                    self, raw_source, storage_offset, size, stride
+                )
+                if raw_self is not None:
+                    torch_mod.Tensor.set_(
+                        raw_self, raw_source, storage_offset, size, stride
+                    )
+        if raw_self is None:
+            self.raw_data = self.as_subclass(torch_mod.Tensor)
+        if isinstance(source, fake_cls):
+            self.device_index = source.device_index
+        return self
+
+    fake_cls.set_ = _inplace_set_
+
+    # FSDP1 post-backward hook fix: FakeCudaTensor.backward() runs autograd on
+    # ``flat_param.raw_data``, so register the post-accumulate grad hook on
+    # ``flat_param.raw_data`` and invoke FSDP1's hook so multi-rank
+    # reduce-scatter runs during backward.
+    try:
+        import torch.distributed.fsdp._runtime_utils as _fsdp_runtime
+    except ImportError:
+        return
+    orig_register = getattr(
+        _fsdp_runtime, "_register_post_backward_hook", None
+    )
+    if orig_register is None:
+        return
+
+    @functools.wraps(orig_register)
+    def _raw_backed_register_post_backward_hook(
+        state: Any, handle: Any
+    ) -> None:
+        if not handle or not torch_mod.is_grad_enabled():
+            return orig_register(state, handle)
+        flat_param = handle.flat_param
+        if (
+            not isinstance(flat_param, fake_cls)
+            or not flat_param.requires_grad
+        ):
+            return orig_register(state, handle)
+        raw = getattr(flat_param, "raw_data", None)
+        if raw is None or not raw.requires_grad:
+            return orig_register(state, handle)
+        if getattr(flat_param, "_fakegpu_post_backward_raw_id", None) == id(
+            raw
+        ):
+            return
+        prev_state = getattr(flat_param, "_post_backward_hook_state", None)
+        if (
+            prev_state is not None
+            and len(prev_state) == 2
+            and prev_state[1] is not None
+        ):
+            try:
+                prev_state[1].remove()
+            except Exception:
+                pass
+
+        def _on_raw_grad(_raw_tensor: Any) -> None:
+            _fsdp_runtime._post_backward_hook(state, handle, flat_param)
+
+        hook_handle = raw.register_post_accumulate_grad_hook(_on_raw_grad)
+        flat_param._post_backward_hook_state = (None, hook_handle)
+        flat_param._fakegpu_post_backward_raw_id = id(raw)
+
+    _fsdp_runtime._register_post_backward_hook = (
+        _raw_backed_register_post_backward_hook
+    )
+
 
 def _cpu_grad_scaler_kernels(torch_mod: Any) -> bool:
     """Whether the GradScaler kernels run on CPU tensors (torch 2.5+ do)."""
@@ -2976,6 +3913,8 @@ def _apply_enhancements_over_upstream(upstream: Any, torch_mod: Any) -> None:
     _patch_fsdp_device_handling()
     _patch_fsdp_runtime_compat(upstream.FakeCudaTensor)
     _patch_fsdp_simulated_gpu(upstream, torch_mod)
+    _install_distributed_memory_accounting(upstream, torch_mod)
+    _install_fsdp2_dtensor_memory_tracking(upstream, torch_mod)
     _patch_transformers_utils()
     _patch_accelerate_utils()
 

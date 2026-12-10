@@ -149,8 +149,8 @@ def probe(library: Path, *, cpu_simulation: bool) -> dict[str, int]:
     a, b, c = (ct.c_float * 1)(2), (ct.c_float * 1)(3), (ct.c_float * 1)(float("nan"))
     alpha, beta = (ct.c_float * 1)(1), (ct.c_float * 1)(0)
     aa, bb, cc = ((P * 1)(ct.addressof(buf)) for buf in (a, b, c))
-    for dtype in (0, 3):  # CUDA_R_32F executes; CUDA_R_8I has no CPU implementation.
-        fallback = skip_gemm or dtype == 3
+    for dtype in (0, 8):  # CUDA_R_32F executes; CUDA_R_8U has no CPU implementation.
+        fallback = skip_gemm or dtype == 8
         check("cublasGemmEx", [Int] * 5 + [P, P, Int, Int, P, Int, Int, P, P, Int, Int, Int, Int],
               [0, 0, 1, 1, 1, alpha, a, dtype, 1, b, dtype, 1, beta, c, dtype, 1, 68, -1],
               [c], fallback=fallback, value=6, typed=True)
@@ -225,7 +225,7 @@ def probe(library: Path, *, cpu_simulation: bool) -> dict[str, int]:
         assert bind("cublasLtMatrixLayoutDestroy", [P])(large_layout) == 0
     for api, obj, attr, invalid in (
         ("cublasLtMatrixLayoutSetAttribute", layout, 1, 2),
-        ("cublasLtMatrixLayoutSetAttribute", layout, 0, 3),
+        ("cublasLtMatrixLayoutSetAttribute", layout, 0, 8),
         ("cublasLtMatmulDescSetAttribute", descriptor, 2, 2),
     ):
         setter = bind(api, [P, Int, P, ct.c_size_t])
@@ -247,9 +247,8 @@ def probe(library: Path, *, cpu_simulation: bool) -> dict[str, int]:
     bias = (ct.c_float * 1)(-2)
     bias_pointer = P(ct.addressof(bias))
     assert setter(descriptor, 8, ct.byref(bias_pointer), ct.sizeof(bias_pointer)) == 0
-    # Auxiliary outputs and activation/bias gradients are not implemented.
-    # Invalid combinations of otherwise known bits must not run either.
-    for epilogue in (130, 134, 160, 164, 136, 152, 192, 208, 256, 512, 0, 3, 34, 999):
+    # Activation/bias gradient epilogues are not implemented; invalid bit combinations must not run.
+    for epilogue in (136, 152, 192, 208, 256, 512, 0, 3, 34, 999):
         value = Int(epilogue)
         assert setter(descriptor, 7, ct.byref(value), ct.sizeof(value)) == 0
         lt_check(True, unchanged=True, extra_outputs=(bias,))
