@@ -303,13 +303,6 @@ def _refresh_smi_publisher() -> None:
     _smi_publisher.start()
 
 
-def _set_tracked_data_ptr(tensor: Any, data_ptr: int) -> None:
-    try:
-        setattr(tensor, "_fakegpu_memory_data_ptr", int(data_ptr))
-    except Exception:
-        pass
-
-
 _TRACKED_STORAGE_RECORDS: dict[tuple[int, int], tuple[Any, int, Any, object]] = {}
 
 
@@ -332,12 +325,7 @@ def _evict_stale_storage_record(tracker: Any, dp: int) -> bool:
             stale = True
     if not stale:
         return False
-    try:
-        old_finalizer.detach()
-    except Exception:
-        pass
-    _TRACKED_STORAGE_RECORDS.pop(key, None)
-    tracker.release(int(dp))
+    old_finalizer()
     return True
 
 
@@ -382,7 +370,6 @@ def _register_tensor_for_memory_tracking(
     tracker = _memory_tracker
     tracker.check_initialized()
     try:
-        _set_tracked_data_ptr(tensor, int(dp))
         if tracker.has_allocation(int(dp)):
             if not _evict_stale_storage_record(tracker, int(dp)):
                 return False
@@ -415,7 +402,7 @@ def _register_tensor_for_memory_tracking(
             current = _TRACKED_STORAGE_RECORDS.get(_key)
             if current is not None and current[3] is _token:
                 _TRACKED_STORAGE_RECORDS.pop(_key, None)
-            _tracker.release(_dp)
+                _tracker.release(_dp)
 
         finalizer = weakref.finalize(storage, _release_storage)
         _TRACKED_STORAGE_RECORDS[key] = (
@@ -535,6 +522,7 @@ def _simulated_cuda_device_index(tensor: Any) -> int | None:
         if tracker is not None:
             dp = _tensor_storage_pointer(target)
             if dp is not None:
+                _evict_stale_storage_record(tracker, dp)
                 tracked_dev = tracker.allocation_device(int(dp))
                 if tracked_dev is not None:
                     return tracked_dev
@@ -566,45 +554,21 @@ def _ensure_tensor_tracked_and_categorized(
     if device_index is None and is_dtensor and fallback_device is not None:
         device_index = int(fallback_device)
 
-    target = local if is_dtensor else tensor
-    if device_index is not None and (isinstance(target, fake_cls) or is_dtensor):
-        dp = _tensor_storage_pointer(target)
-        if dp is None or not tracker.has_allocation(int(dp)):
-            meta: dict[str, Any] = {"category": category}
-            if source:
-                meta["source"] = source
-            _register_tensor_for_memory_tracking(
-                target,
-                int(device_index),
-                metadata=meta,
-            )
-    _mark_tensor_memory_category(target, category)
+    if device_index is not None and (isinstance(local, fake_cls) or is_dtensor):
+        meta = {"category": category}
+        if source:
+            meta["source"] = source
+        _register_tensor_for_memory_tracking(local, device_index, metadata=meta)
+    _mark_tensor_memory_category(local, category)
 
 
 def _mark_tensor_memory_category(tensor: Any, category: str) -> None:
     tracker = _memory_tracker
     if tracker is None or _is_fake_tensor(tensor):
         return
-    local = _unwrap_dtensor_local(tensor)
-    if local is not tensor:
-        _mark_tensor_memory_category(local, category)
-        return
-    dp = getattr(tensor, "_fakegpu_memory_data_ptr", None)
-    if dp is not None:
-        tracker.mark_category(int(dp), category)
-        return
-    try:
-        dp = tensor.untyped_storage().data_ptr()
-    except Exception:
-        raw = getattr(tensor, "raw_data", None)
-        if raw is None:
-            return
-        try:
-            dp = raw.untyped_storage().data_ptr()
-        except Exception:
-            return
-    if dp:
-        tracker.mark_category(int(dp), category)
+    dp = _tensor_storage_pointer(tensor)
+    if dp and not _evict_stale_storage_record(tracker, dp):
+        tracker.mark_category(dp, category)
 
 
 def _iter_tensors(value: Any):
@@ -814,6 +778,7 @@ def _pack_autograd_saved_tensor(tensor: Any) -> Any:
         nbytes = int(storage.nbytes())
         if raw_data_ptr == 0 or nbytes == 0:
             return tensor
+        _evict_stale_storage_record(tracker, raw_data_ptr)
         metadata = {
             "dtype": str(getattr(tensor, "dtype", None)),
             "shape": _safe_tensor_shape(tensor),
@@ -2452,7 +2417,6 @@ def _install_module_moves_in_place(upstream: Any, torch_mod: Any) -> None:
                     converted = buf
                 else:
                     converted = upstream.wrap_tensor(buf.detach().clone(), device_index=index)
-                    converted.raw_data = buf.detach().clone()
                     converted.device_index = index
                 _memo["buffers"][id(buf)] = converted
             module._buffers[name] = converted
@@ -2827,18 +2791,7 @@ def _install_wrap_tensor_tracking(upstream: Any) -> None:
         result = _orig_wrap_tensor(t, device_index=device_index)
         if _memory_tracker is not None:
             actual_idx = getattr(result, "device_index", 0)
-            tracked_data_ptr = getattr(
-                t,
-                "_fakegpu_memory_data_ptr",
-                None,
-            )
-            if (
-                tracked_data_ptr is not None
-                and _memory_tracker.has_allocation(int(tracked_data_ptr))
-            ):
-                _set_tracked_data_ptr(result, int(tracked_data_ptr))
-            else:
-                _register_tensor_for_memory_tracking(result, actual_idx)
+            _register_tensor_for_memory_tracking(result, actual_idx)
         return result
 
     upstream.wrap_tensor = _hooked_wrap_tensor
@@ -2965,17 +2918,10 @@ def _memory_api_tracker() -> _DeviceMemoryTracker:
 
 def _tensor_storage_pointer(tensor: Any) -> int | None:
     tensor = _unwrap_dtensor_local(tensor)
-    dp = getattr(tensor, "_fakegpu_memory_data_ptr", None)
-    if dp is not None:
-        return int(dp)
-    for candidate in (tensor, getattr(tensor, "raw_data", None)):
-        if candidate is None:
-            continue
-        try:
-            return int(candidate.untyped_storage().data_ptr())
-        except Exception:
-            continue
-    return None
+    try:
+        return int(getattr(tensor, "raw_data", tensor).untyped_storage().data_ptr())
+    except Exception:
+        return None
 
 
 def _install_tracked_memory_api(torch_mod: Any) -> None:
@@ -3741,12 +3687,59 @@ def _install_distributed_memory_accounting(
     upstream._dist_destroy_process_group = _tracked_destroy_process_group
 
 
+def _install_fsdp2_storage_hooks(fake_cls: type) -> None:
+    try:
+        from torch.distributed.fsdp._fully_shard import _fsdp_param, _fsdp_param_group
+    except ImportError:
+        return
+
+    def _track_resize(resize: Any) -> Any:
+        @functools.wraps(resize)
+        def _resize(tensor: Any) -> Any:
+            if not isinstance(tensor, fake_cls):
+                return resize(tensor)
+            # Resharding empties the storage while FSDP keeps the tensor for
+            # the next all-gather. Its storage finalizer will not run here.
+            old_ptr = _tensor_storage_pointer(tensor)
+            result = resize(tensor)
+            if old_ptr:
+                _evict_stale_storage_record(_memory_tracker, old_ptr)
+            _register_tensor_for_memory_tracking(tensor, tensor.device_index)
+            return result
+
+        return _resize
+
+    alloc_storage = _fsdp_param.alloc_storage
+    _fsdp_param.alloc_storage = _track_resize(alloc_storage)
+    # The single-rank path imports the helper directly into the group module.
+    if getattr(_fsdp_param_group, "alloc_storage", None) is alloc_storage:
+        _fsdp_param_group.alloc_storage = _fsdp_param.alloc_storage
+    _fsdp_param.free_storage = _track_resize(_fsdp_param.free_storage)
+
+    post_backward = _fsdp_param_group.FSDPParamGroup.post_backward
+
+    @functools.wraps(post_backward)
+    def _post_backward(group: Any, *args: Any, **kwargs: Any) -> Any:
+        result = post_backward(group, *args, **kwargs)
+        for param in group.fsdp_params:
+            if param.offload_to_cpu:
+                continue
+            grad = param.sharded_param.grad
+            if grad is not None:
+                _ensure_tensor_tracked_and_categorized(grad, "gradient", source="fsdp2_backward")
+        return result
+
+    _fsdp_param_group.FSDPParamGroup.post_backward = _post_backward
+
+
 def _install_fsdp2_dtensor_memory_tracking(
     upstream: Any, torch_mod: Any
 ) -> None:
     """Fix FSDP2 DTensor device reporting and sharded param/optimizer accounting."""
 
     fake_cls = upstream.FakeCudaTensor
+    if _MEMORY_TRACKING:
+        _install_fsdp2_storage_hooks(fake_cls)
     dtensor_classes: list[type] = []
     for mod_name in ("torch.distributed.tensor", "torch.distributed._tensor"):
         try:

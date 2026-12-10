@@ -2156,8 +2156,6 @@ class _DeviceMemoryTracker:
         self._lock = threading.RLock()
         self._next_synthetic_data_ptr = -1
         self._synthetic_saved_raw_ptrs: dict[int, dict[str, int]] = {}
-        self._held_saved_raw_ptrs: dict[int, int] = {}
-        self._pending_saved_releases: set[int] = set()
         self._next_pool_id = 1
         self._pool_stacks: list[list[int]] = [[] for _ in per_device_bytes]
         self._pinned_pools: set[int] = set()
@@ -2310,9 +2308,6 @@ class _DeviceMemoryTracker:
     def release(self, data_ptr: int) -> None:
         """Unregister an allocation."""
         with self._lock:
-            if self._held_saved_raw_ptrs.get(data_ptr, 0) > 0:
-                self._pending_saved_releases.add(data_ptr)
-                return
             rec = self._allocs.get(data_ptr)
             pool_id = int(rec.get("mem_pool_id", 0)) if rec else 0
             if pool_id and pool_id in self._pinned_pools:
@@ -2515,10 +2510,9 @@ class _DeviceMemoryTracker:
         """Track an autograd-saved raw tensor that is hidden behind a high-level op."""
         with self._lock:
             if raw_data_ptr in self._allocs:
-                self._held_saved_raw_ptrs[raw_data_ptr] = (
-                    self._held_saved_raw_ptrs.get(raw_data_ptr, 0) + 1
-                )
-                return raw_data_ptr
+                # The packed tensor keeps its storage alive. FSDP can still resize
+                # that storage to zero and reuse its old address during backward.
+                return None
             existing = self._synthetic_saved_raw_ptrs.get(raw_data_ptr)
             if existing is not None:
                 existing["refs"] += 1
@@ -2543,18 +2537,6 @@ class _DeviceMemoryTracker:
 
     def release_saved_tensor(self, raw_data_ptr: int) -> None:
         with self._lock:
-            held_refs = self._held_saved_raw_ptrs.get(raw_data_ptr)
-            if held_refs is not None:
-                held_refs -= 1
-                if held_refs > 0:
-                    self._held_saved_raw_ptrs[raw_data_ptr] = held_refs
-                    return
-                self._held_saved_raw_ptrs.pop(raw_data_ptr, None)
-                if raw_data_ptr in self._pending_saved_releases:
-                    self._pending_saved_releases.remove(raw_data_ptr)
-                    self.release(raw_data_ptr)
-                return
-
             existing = self._synthetic_saved_raw_ptrs.get(raw_data_ptr)
             if existing is None:
                 return

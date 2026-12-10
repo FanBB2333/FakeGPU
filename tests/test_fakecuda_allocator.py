@@ -55,6 +55,31 @@ def test_saved_tensor_unpack_detaches_stale_finalizer() -> None:
     assert tracker.memory_stats(0)["requested_bytes.all.current"] == 1_000
 
 
+def test_saved_storage_address_can_be_reused_by_a_shard(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    from fakegpu import torch_patch
+
+    tracker = _DeviceMemoryTracker([64 * MIB])
+    monkeypatch.setattr(torch_patch, "_memory_tracker", tracker)
+    full = torch.empty(16_384, dtype=torch.float32)
+    shard = torch.empty(8_192, dtype=torch.float32)
+    storage = full.untyped_storage()
+    with monkeypatch.context() as host_allocator:
+        # Force the address reuse that otherwise depends on the host allocator.
+        host_allocator.setattr(storage, "data_ptr", shard.untyped_storage().data_ptr)
+        assert torch_patch._register_tensor_for_memory_tracking(full, 0)
+        saved = torch_patch._pack_autograd_saved_tensor(full)
+        storage.resize_(0)
+
+    assert torch_patch._register_tensor_for_memory_tracking(
+        shard, 0, metadata={"category": "gradient"}
+    )
+    torch_patch._unpack_autograd_saved_tensor(saved)
+    del saved, full, storage
+    gc.collect()
+    assert tracker.current_bytes_by_category(0) == {"gradient": 32_768}
+
+
 def test_small_allocations_share_and_release_cached_segment() -> None:
     tracker = _DeviceMemoryTracker([64 * MIB], caching_allocator=True)
 

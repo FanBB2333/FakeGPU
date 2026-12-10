@@ -351,6 +351,8 @@ def _mp_fsdp_worker(
     x = torch.randn(4, 128).to(f"cuda:{rank}")
     loss = model(x).pow(2).mean()
     loss.backward()
+    backward = fakegpu.torch_patch.memory_snapshot()["devices"][rank]
+    grad_bytes = backward["current_bytes_by_category"].get("gradient", 0)
     optimizer.step()
 
     snap = fakegpu.torch_patch.memory_snapshot()["devices"][rank]
@@ -379,6 +381,7 @@ def _mp_fsdp_worker(
             "local_param_bytes": local_param_bytes,
             "param_devices": param_devices,
             "mem_after_shard": mem_after_shard,
+            "grad_bytes": grad_bytes,
             "categories": cats,
             "weights_head": full_weights,
         }
@@ -475,6 +478,7 @@ def test_multiprocess_fsdp2_sharding_numerical_and_memory(
     for r in range(2):
         expected_shard = ranks[r]["full_param_bytes"] // 2
         assert ranks[r]["local_param_bytes"] == expected_shard
+        assert ranks[r]["grad_bytes"] == expected_shard
         assert ranks[r]["param_devices"] == [f"cuda:{r}", f"cuda:{r}"]
         assert ranks[r]["loss"] == pytest.approx(float(ref_losses[r].item()), abs=1e-5)
         # Each rank tracks its sharded parameters and AdamW optimizer state (2x shard bytes).

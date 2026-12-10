@@ -1126,10 +1126,12 @@ def test_fully_shard_builds_its_default_mesh_on_cuda(tmp_path: Path) -> None:
             sharded = torch.cuda.memory_allocated()
             model(torch.randn(64, 1024, device="cuda")).sum().backward()
             grad = parameter.grad
+            categories = fakegpu.torch_patch.memory_snapshot()["devices"][0]["current_bytes_by_category"]
             return {"mesh": parameter.device_mesh.device_type, "type": type(parameter).__name__,
                     "grad_none": [p.grad is None for p in model.parameters()],
                     "grad": [type(grad).__name__, str(grad.placements), list(grad.shape)],
-                    "grad_bytes": torch.cuda.memory_allocated() - sharded}
+                    "grad_bytes": categories.get("gradient", 0),
+                    "allocated_delta": torch.cuda.memory_allocated() - sharded}
         probe("default_mesh", run)
     """)
     run = results["default_mesh"]
@@ -1137,4 +1139,5 @@ def test_fully_shard_builds_its_default_mesh_on_cuda(tmp_path: Path) -> None:
     assert run["type"] == "DTensor"
     assert run["grad_none"] == [False] * 4
     assert run["grad"] == ["DTensor", "(Shard(dim=0),)", [1024, 1024]]
-    assert run["grad_bytes"] >= 4 * 1024 * 1024 * 4
+    assert run["grad_bytes"] == 4 * 1024 * 1024 * 4
+    assert run["allocated_delta"] >= run["grad_bytes"]
