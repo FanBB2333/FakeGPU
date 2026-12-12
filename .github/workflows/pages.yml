@@ -6,6 +6,8 @@ on:
     paths:
       - "website/**"
       - ".github/workflows/pages.yml"
+      - "scripts/validation/build_public_site.py"
+      - "scripts/validation/check_release_privacy.py"
   workflow_dispatch:
 
 permissions:
@@ -19,32 +21,18 @@ concurrency:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Check out the website source
         uses: actions/checkout@v4
-
-      - name: Check out published test reports
-        uses: actions/checkout@v4
         with:
-          ref: reports
-          path: _reports
-
-      - name: Check out the archived report pages
-        uses: actions/checkout@v4
-        with:
-          ref: 03f179b6a3fb232b5cc72f45baea12ecf0ab3331
-          path: _archive
+          persist-credentials: false
 
       - uses: actions/configure-pages@v5
 
-      - name: Assemble the site and keep existing report URLs
-        run: |
-          mkdir -p _site/test _site/test-results
-          cp -a website/. _site/
-          cp _archive/test/report.html _site/test/
-          cp _archive/test-results/index.html _site/test-results/
-          cp -a _reports/test-results/. _site/test-results/
+      - name: Generate and check redacted copies at the existing report URLs
+        run: python3 -m scripts.validation.build_public_site
 
       - uses: actions/upload-pages-artifact@v3
         with:

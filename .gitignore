@@ -26,6 +26,7 @@ build*/
 cmake-build-*/
 dist/
 site/
+_site/
 CMakeCache.txt
 CMakeFiles/
 Makefile

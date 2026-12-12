@@ -1,0 +1,18 @@
+{
+  "test/report.html": {"passed": 80, "failed": 0, "skipped": 0, "xfailed": 1},
+  "test-results/framework-compat/report.html": {"passed": 24, "failed": 0, "skipped": 1, "xfailed": 0},
+  "test-results/framework-compat-phase3/report.html": {"passed": 11, "failed": 0, "skipped": 0, "xfailed": 0},
+  "test-results/peak-vram-check/report.html": {"passed": 79, "failed": 2, "skipped": 0, "xfailed": 0},
+  "test-results/precommit/report-2.11.0.html": {"passed": 81, "failed": 0, "skipped": 0, "xfailed": 0},
+  "test-results/torch-patch-matrix/report.html": {"passed": 35, "failed": 0, "skipped": 0, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.6.0-pilot/report.html": {"passed": 65, "failed": 15, "skipped": 0, "xfailed": 1},
+  "test-results/torch-patch-matrix/2.6.0-afterfix/report.html": {"passed": 78, "failed": 0, "skipped": 3, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.6.0/report.html": {"passed": 78, "failed": 0, "skipped": 3, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.7.1/report.html": {"passed": 78, "failed": 0, "skipped": 3, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.8.0/report.html": {"passed": 79, "failed": 0, "skipped": 2, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.9.1/report.html": {"passed": 81, "failed": 0, "skipped": 0, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.10.0/report.html": {"passed": 81, "failed": 0, "skipped": 0, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.11.0/report.html": {"passed": 81, "failed": 0, "skipped": 0, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.11.0-rerun/report.html": {"passed": 79, "failed": 2, "skipped": 0, "xfailed": 0},
+  "test-results/torch-patch-matrix/2.11.0-rerun2/report.html": {"passed": 81, "failed": 0, "skipped": 0, "xfailed": 0}
+}

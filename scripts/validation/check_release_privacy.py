@@ -19,9 +19,12 @@ import zipfile
 _URL = re.compile(rb"https?://[^\s\"'<>]+")
 _HOME = re.compile(rb"/(?:Users|home)/([A-Za-z0-9_.-]+)")
 _PYTEST_HOME = re.compile(rb"/pytest-of-([A-Za-z0-9_.-]+)")
+# Review bundles can contain escaped scripts as well as JSON fields.
+# Target hardware identifiers and leave unrelated run UUIDs intact.
 _HARDWARE_UUID = re.compile(
-    rb'"(?:gpu_uuid|device_uuid)\\*"\s*:\s*\\*"(?:GPU-)?'
-    rb'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+    rb"(?:GPU-|MIG-|(?:gpu_uuid|device_uuid|GPU)[\\'\"]*\]?\s*(?::|==?|!=)\s*[\\'\"]*)"
+    rb"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+    re.IGNORECASE,
 )
 _SAFE_HOME = {b"user", b"example", b"runner", b"redacted"}
 _SECRETS = {

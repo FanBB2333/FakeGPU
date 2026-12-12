@@ -37,6 +37,26 @@ def test_evidence_hardware_uuid_is_redacted_without_rejecting_synthetic_tests():
     assert check_payload("tests/data/native_evidence.json", payload.replace(identifier, b"withheld")) == []
 
 
+@pytest.mark.parametrize("prefix", [
+    "GPU = '", 'GPU = "', "env['gpu_uuid']== '", 'sample["device_uuid"] != "',
+    'device_uuid: ', "GPU-", "MIG-",
+])
+def test_hardware_ids_in_embedded_review_scripts_are_checked(prefix):
+    import json
+
+    identifier = "-".join("a" * size for size in (8, 4, 4, 4, 12))
+    source = json.dumps({"review_text": prefix + identifier})
+    bundle = gzip.compress(json.dumps({"text": source}).encode())
+    assert check_payload("tests/data/review.json.gz", bundle) == ["hardware-uuid"]
+    assert check_payload("tests/test_simulation.py", source.encode()) == []
+
+
+def test_experiment_run_ids_are_allowed():
+    run_id = b"-".join(b"a" * size for size in (8, 4, 4, 4, 12))
+    data = b'{"run_uuid": "' + run_id + b'", "gpu_uuid": "withheld"}'
+    assert check_payload("tests/data/measurements.json", data) == []
+
+
 def test_distribution_members_and_links_are_checked_without_extraction(tmp_path):
     wheel = tmp_path / "test.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
